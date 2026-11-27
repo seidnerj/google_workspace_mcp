@@ -73,9 +73,10 @@ TASKS_READONLY_SCOPE = "https://www.googleapis.com/auth/tasks.readonly"
 # Google Contacts (People API) scopes
 CONTACTS_SCOPE = "https://www.googleapis.com/auth/contacts"
 CONTACTS_READONLY_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
-# Auto-collected "Other contacts" and the Workspace directory -- read-only sources
-# Gmail itself uses to resolve recipient display names during compose/reply.
-# Requested only when GMAIL_EXTENDED_NAME_LOOKUP is enabled.
+# Auto-collected "Other contacts" (requested by default for
+# search_contacts(source="other")) and the Workspace directory. Gmail also uses
+# both to resolve recipient display names during compose/reply; that lookup,
+# and the directory scope, are enabled only by GMAIL_EXTENDED_NAME_LOOKUP.
 CONTACTS_OTHER_READONLY_SCOPE = (
     "https://www.googleapis.com/auth/contacts.other.readonly"
 )
@@ -212,17 +213,18 @@ SLIDES_SCOPES = [SLIDES_SCOPE, SLIDES_READONLY_SCOPE]
 
 TASKS_SCOPES = [TASKS_SCOPE, TASKS_READONLY_SCOPE]
 
-CONTACTS_SCOPES = [CONTACTS_SCOPE, CONTACTS_READONLY_SCOPE]
-CONTACTS_READONLY_SCOPES = [CONTACTS_READONLY_SCOPE]
+CONTACTS_SCOPES = [
+    CONTACTS_SCOPE,
+    CONTACTS_READONLY_SCOPE,
+    CONTACTS_OTHER_READONLY_SCOPE,
+]
+CONTACTS_READONLY_SCOPES = [CONTACTS_READONLY_SCOPE, CONTACTS_OTHER_READONLY_SCOPE]
 
-# Opt-in extra name sources for Gmail compose; off by default so a default
-# deployment asks for no new consent scopes.
+# Opt-in directory name source for Gmail compose; off by default so a default
+# deployment asks for no directory consent.
 if is_extended_name_lookup_enabled():
-    CONTACTS_SCOPES += [CONTACTS_OTHER_READONLY_SCOPE, DIRECTORY_READONLY_SCOPE]
-    CONTACTS_READONLY_SCOPES += [
-        CONTACTS_OTHER_READONLY_SCOPE,
-        DIRECTORY_READONLY_SCOPE,
-    ]
+    CONTACTS_SCOPES += [DIRECTORY_READONLY_SCOPE]
+    CONTACTS_READONLY_SCOPES += [DIRECTORY_READONLY_SCOPE]
 
 CUSTOM_SEARCH_SCOPES = [CUSTOM_SEARCH_SCOPE]
 

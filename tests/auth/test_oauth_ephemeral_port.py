@@ -338,15 +338,15 @@ def test_attachment_url_uses_ephemeral_port(monkeypatch):
     assert urlparse(url).port == bound["port"]
 
 
-def test_gmail_trusted_attachment_origin_tracks_current_port(monkeypatch):
-    """Regression: the trusted local attachment origin must follow the port
-    published at auth time, not the value frozen when gmail_tools was imported."""
+def test_trusted_attachment_base_tracks_current_port(monkeypatch):
+    """Regression: the trusted local attachment base must follow the port
+    published at auth time, not the value frozen when the module was imported."""
     # Import before publishing the port, as happens at real server startup.
-    from gmail import gmail_tools
+    from core import attachment_storage
 
     monkeypatch.setenv("WORKSPACE_MCP_RESOLVED_PORT", "1")
     monkeypatch.setenv("WORKSPACE_MCP_PORT", "54321")
 
-    origins = gmail_tools._get_trusted_attachment_origins()
+    bases = attachment_storage._trusted_attachment_bases()
 
-    assert any(netloc.endswith(":54321") for _, netloc in origins)
+    assert any(netloc.endswith(":54321") for _, netloc, _ in bases)

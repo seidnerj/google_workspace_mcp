@@ -739,7 +739,7 @@ async def test_forward_refuses_unfetchable_body(as_draft):
         attachments_data=ValueError("body fetch failed"),
     )
 
-    with pytest.raises(UserInputError, match="body could not be fetched"):
+    with pytest.raises(ToolError, match="original message body"):
         await _forward_gmail_message_impl(
             service=mock_service,
             message_id="msgbig",

@@ -37,11 +37,15 @@ class TestScopes:
     def teardown_method(self):
         importlib.reload(scopes)
 
-    def test_default_requests_no_new_scopes(self, monkeypatch):
+    def test_default_requests_no_directory_scope(self, monkeypatch):
+        # Other contacts is requested by default for search_contacts(source="other");
+        # only the directory scope is gated by the flag.
         monkeypatch.delenv("GMAIL_EXTENDED_NAME_LOOKUP", raising=False)
         importlib.reload(scopes)
-        assert not EXTRA & set(scopes.CONTACTS_SCOPES)
-        assert not EXTRA & set(scopes.TOOL_READONLY_SCOPES_MAP["contacts"])
+        assert DIRECTORY_READONLY_SCOPE not in scopes.CONTACTS_SCOPES
+        assert (
+            DIRECTORY_READONLY_SCOPE not in scopes.TOOL_READONLY_SCOPES_MAP["contacts"]
+        )
 
     def test_flag_on_requests_both_scopes(self, monkeypatch):
         monkeypatch.setenv("GMAIL_EXTENDED_NAME_LOOKUP", "1")
