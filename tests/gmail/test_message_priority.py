@@ -103,6 +103,7 @@ def test_prepare_gmail_message_default_has_no_priority_headers() -> None:
 
 def test_prepare_gmail_message_web_low_priority_sets_headers() -> None:
     raw = _prepare_gmail_message_web(
+        sent_at=None,
         subject="Hello",
         plain_body="Body",
         html_body="<div>Body</div>",
@@ -118,6 +119,7 @@ def test_prepare_gmail_message_web_low_priority_sets_headers() -> None:
 
 def test_prepare_gmail_message_web_default_has_no_priority_headers() -> None:
     raw = _prepare_gmail_message_web(
+        sent_at=None,
         subject="Hello",
         plain_body="Body",
         html_body="<div>Body</div>",

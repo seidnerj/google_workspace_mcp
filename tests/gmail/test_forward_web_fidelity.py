@@ -257,6 +257,7 @@ async def test_forward_html_probes_with_attachment():
 
 def _web_skeleton(**kwargs):
     raw_b64 = _prepare_gmail_message_web(
+        sent_at=None,
         subject="Fwd: doc",
         plain_body="plain",
         html_body="<div>html</div>",

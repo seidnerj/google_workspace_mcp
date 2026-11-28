@@ -51,7 +51,7 @@ def _build(**kwargs) -> str:
         from_name="Grace Hopper",
     )
     fields.update(kwargs)
-    raw = _prepare_gmail_message_web(**fields)
+    raw = _prepare_gmail_message_web(**{"sent_at": None, **fields})
     return base64.urlsafe_b64decode(raw.encode()).decode("utf-8")
 
 
@@ -594,6 +594,7 @@ class TestPartMimeTypeSanitization:
         from gmail.gmail_helpers import _prepare_gmail_message_web
 
         raw_b64 = _prepare_gmail_message_web(
+            sent_at=None,
             subject="s",
             plain_body="p",
             html_body="<div>p</div>",

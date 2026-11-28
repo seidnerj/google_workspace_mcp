@@ -2652,7 +2652,9 @@ async def test_non_reply_never_quotes(tool):
     ],
     ids=["unparseable-date", "fetch-failed"],
 )
-async def test_reply_reports_dropped_quote(tool, thread, reason):
+async def test_reply_reports_dropped_quote(tool, thread, reason, monkeypatch):
+    # A configured zone keeps the result free of the time zone fallback note.
+    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
     service = _reply_quote_service(thread)
 
     result = await _unwrap(tool)(
@@ -2855,7 +2857,11 @@ async def test_reply_attribution_calendar_error_keeps_offset_and_notes(
 
 @pytest.mark.asyncio
 @_REPLY_TOOLS
-async def test_no_time_zone_lookup_when_nothing_is_quoted(tool, monkeypatch):
+async def test_no_time_zone_lookup_when_draft_has_no_date_and_no_quote(
+    tool, monkeypatch
+):
+    """The zone is looked up only when something uses it."""
+    monkeypatch.setattr(gmail_tools, "DRAFTS_CARRY_DATE_HEADER", False)
     monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
     calendar = _calendar_service("Asia/Jerusalem")
     service = _reply_quote_service(_API_STAMPED_THREAD)
@@ -2872,7 +2878,11 @@ async def test_no_time_zone_lookup_when_nothing_is_quoted(tool, monkeypatch):
         quote_original=False,
     )
 
-    calendar.settings.assert_not_called()
+    if tool is send_gmail_message:
+        # A sent message always carries a Date header in the owner's zone.
+        calendar.settings.assert_called_once()
+    else:
+        calendar.settings.assert_not_called()
     assert "time zone" not in result
 
 

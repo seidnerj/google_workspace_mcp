@@ -47,7 +47,9 @@ def test_web_headers_obey_line_and_encoded_word_limits(field, value):
         to="you@example.com",
     )
     fields[field] = value
-    raw = base64.urlsafe_b64decode(_prepare_gmail_message_web(**fields))
+    raw = base64.urlsafe_b64decode(
+        _prepare_gmail_message_web(**{"sent_at": None, **fields})
+    )
     headers = raw.split(b"\r\n\r\n", 1)[0]
     assert max(map(len, headers.split(b"\r\n"))) <= 998
     words = re.findall(rb"=\?[^?]+\?[bBqQ]\?[^?]*\?=", headers)

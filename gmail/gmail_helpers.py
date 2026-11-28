@@ -19,7 +19,12 @@ from email.header import Header
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import default as default_email_policy
-from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from email.utils import (
+    format_datetime,
+    getaddresses,
+    parseaddr,
+    parsedate_to_datetime,
+)
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
@@ -1633,6 +1638,8 @@ def _prepare_gmail_message_web(
     attachment_parts: Optional[List[Dict[str, Any]]] = None,
     include_bcc_header: bool = True,
     priority: MessagePriority = "normal",
+    *,
+    sent_at: Optional[datetime],
 ) -> str:
     """Assemble a Gmail-web faithful raw message.
 
@@ -1649,6 +1656,10 @@ def _prepare_gmail_message_web(
 
     ``include_bcc_header`` is False on the SMTP transport, where Bcc travels in
     the envelope only; the Gmail API path keeps the header and strips it itself.
+
+    ``sent_at`` (an aware datetime) becomes the RFC 5322 Date header, in its own
+    offset, right after MIME-Version as Gmail web writes it. None omits it, and
+    Gmail then stamps the submission time in an offset of its choosing.
     """
     subject = _reply_subject(_checked_header("Subject", subject), in_reply_to)
     if not subject.isascii():
@@ -1658,6 +1669,8 @@ def _prepare_gmail_message_web(
         )
 
     headers: List[tuple[str, str]] = [("MIME-Version", "1.0")]
+    if sent_at is not None:
+        headers.append(("Date", format_datetime(sent_at)))
     if references:
         # Fold the References chain with CRLF + TAB per RFC 5322 continuation.
         folded = "\r\n\t".join(_checked_header("References", references).split())
@@ -1717,6 +1730,7 @@ def _build_web_compose_raw(
     attachment_parts: List[Dict[str, Any]],
     include_bcc_header: bool,
     priority: MessagePriority,
+    sent_at: Optional[datetime],
 ) -> str:
     """Build a Gmail-web raw message for the send/draft paths.
 
@@ -1746,6 +1760,7 @@ def _build_web_compose_raw(
         attachment_parts=attachment_parts,
         include_bcc_header=include_bcc_header,
         priority=priority,
+        sent_at=sent_at,
     )
 
 

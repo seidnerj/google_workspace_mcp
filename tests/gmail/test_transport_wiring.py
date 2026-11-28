@@ -340,6 +340,8 @@ class TestApiPathByteIdentical:
     async def test_send_result_byte_identical_no_attachments(self, monkeypatch):
         """env=api: result must be exactly 'Email sent! Message ID: <id>'."""
         _patch_transport(monkeypatch, "api", None, "")
+        # A configured zone keeps the result free of the time zone fallback note.
+        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
 
         svc = _gmail_service(sent_id="exact-001")
         result = await _unwrap(send_gmail_message)(
@@ -485,6 +487,8 @@ class TestApiPathWithAttachments:
         import base64 as _base64
 
         _patch_transport(monkeypatch, "api", None, "")
+        # A configured zone keeps the result free of the time zone fallback note.
+        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
 
         svc = _gmail_service(sent_id="attach-001")
 
@@ -546,6 +550,7 @@ class TestWebBuilderBccGate:
         from gmail.gmail_helpers import _prepare_gmail_message_web
 
         raw_b64 = _prepare_gmail_message_web(
+            sent_at=None,
             subject="s",
             plain_body="p",
             html_body="<div>p</div>",

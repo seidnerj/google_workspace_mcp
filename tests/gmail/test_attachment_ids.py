@@ -67,6 +67,7 @@ def _web_attachment_parts(raw_b64url: str):
 def test_web_compose_regular_attachments_get_unique_matching_ids():
     """The Gmail-web path emits X-Attachment-Id and a matching Content-ID too."""
     raw_b64 = _prepare_gmail_message_web(
+        sent_at=None,
         subject="attachment-id-test",
         plain_body="three files",
         html_body="<div>three files</div>",
