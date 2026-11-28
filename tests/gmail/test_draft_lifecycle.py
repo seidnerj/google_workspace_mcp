@@ -681,3 +681,34 @@ async def test_delete_draft_not_found_becomes_tool_error(decorated_service):
     )
     with pytest.raises(ToolError, match="delete_gmail_draft"):
         await _tool(delete_gmail_draft)(user_google_email=EMAIL, draft_id="r-gone")
+
+
+@pytest.mark.asyncio
+async def test_update_into_a_thread_whose_messages_are_all_hidden_names_the_cause():
+    service = _mock_gmail_service()
+    service.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+        "messages": [
+            {
+                "labelIds": ["TRASH"],
+                "payload": {
+                    "headers": [
+                        {"name": "Message-ID", "value": "<gone@example.com>"},
+                        {"name": "Subject", "value": "Plan"},
+                        {"name": "From", "value": "sender@example.com"},
+                    ]
+                },
+            }
+        ]
+    }
+
+    with pytest.raises(UserInputError, match="is in Trash or Spam"):
+        await _unwrap(update_gmail_draft)(
+            service=service,
+            user_google_email=EMAIL,
+            draft_id="r-9",
+            body="Updated reply",
+            thread_id="thread-1",
+            include_signature=False,
+        )
+
+    _drafts(service).update.assert_not_called()
