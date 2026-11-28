@@ -54,15 +54,32 @@ def get_send_transport() -> Literal["api", "smtp"]:
         return "api"
 
 
-def get_gmail_display_timezone() -> str | None:
+_warned_deprecated_gmail_timezone = False
+
+
+def get_gmail_timezone() -> str | None:
     """The account owner's IANA zone for Gmail times, if configured.
 
     It sets the offset of an outgoing message's Date header and the time shown
-    for a quoted or forwarded message. Reads GMAIL_DISPLAY_TIMEZONE (e.g.
-    ``Asia/Jerusalem``). Unset or blank returns None, and the account's Google
-    Calendar time zone is used instead.
+    for a quoted or forwarded message. Reads GMAIL_TIMEZONE (e.g.
+    ``Asia/Jerusalem``), else the deprecated GMAIL_DISPLAY_TIMEZONE, its name
+    from before it also set the Date header (one warning when it is used).
+    Unset or blank returns None, and the account's Google Calendar time zone is
+    used instead.
     """
-    return os.getenv("GMAIL_DISPLAY_TIMEZONE", "").strip() or None
+    global _warned_deprecated_gmail_timezone
+    value = os.getenv("GMAIL_TIMEZONE", "").strip()
+    if value:
+        return value
+    legacy = os.getenv("GMAIL_DISPLAY_TIMEZONE", "").strip()
+    if not legacy:
+        return None
+    if not _warned_deprecated_gmail_timezone:
+        _warned_deprecated_gmail_timezone = True
+        logger.warning(
+            "GMAIL_DISPLAY_TIMEZONE is deprecated; rename it to GMAIL_TIMEZONE"
+        )
+    return legacy
 
 
 def is_extended_name_lookup_enabled() -> bool:

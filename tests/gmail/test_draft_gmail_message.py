@@ -2104,7 +2104,7 @@ async def test_draft_gmail_message_forward_creates_draft_instead_of_sending(
     monkeypatch,
 ):
     # A configured zone keeps the result free of the time zone fallback note.
-    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
+    monkeypatch.setenv("GMAIL_TIMEZONE", "UTC")
     mock_service = _mock_gmail_service()
     mock_service.users().messages().get().execute.return_value = {
         "payload": {
@@ -2654,7 +2654,7 @@ async def test_non_reply_never_quotes(tool):
 )
 async def test_reply_reports_dropped_quote(tool, thread, reason, monkeypatch):
     # A configured zone keeps the result free of the time zone fallback note.
-    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
+    monkeypatch.setenv("GMAIL_TIMEZONE", "UTC")
     service = _reply_quote_service(thread)
 
     result = await _unwrap(tool)(
@@ -2765,9 +2765,9 @@ _API_STAMPED_THREAD = {
 
 async def _quoted_reply(tool, monkeypatch, *, calendar_service, env=None):
     if env is None:
-        monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+        monkeypatch.delenv("GMAIL_TIMEZONE", raising=False)
     else:
-        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", env)
+        monkeypatch.setenv("GMAIL_TIMEZONE", env)
     service = _reply_quote_service(_API_STAMPED_THREAD)
     result = await _unwrap(tool)(
         service=service,
@@ -2836,7 +2836,7 @@ async def test_reply_attribution_without_calendar_scope_keeps_offset_and_notes(
     assert "On Sat, 28 Nov 2026 at 7:36, Ada Lovelace" in html_body
     assert "sender's time zone" in result
     assert "https://www.googleapis.com/auth/calendar.readonly" in result
-    assert "GMAIL_DISPLAY_TIMEZONE" in result
+    assert "GMAIL_TIMEZONE" in result
 
 
 @pytest.mark.asyncio
@@ -2852,7 +2852,7 @@ async def test_reply_attribution_calendar_error_keeps_offset_and_notes(
 
     assert "On Sat, 28 Nov 2026 at 7:36, Ada Lovelace" in html_body
     assert "calendar down" in result
-    assert "GMAIL_DISPLAY_TIMEZONE" in result
+    assert "GMAIL_TIMEZONE" in result
 
 
 @pytest.mark.asyncio
@@ -2862,7 +2862,7 @@ async def test_no_time_zone_lookup_when_draft_has_no_date_and_no_quote(
 ):
     """The zone is looked up only when something uses it."""
     monkeypatch.setattr(gmail_tools, "DRAFTS_CARRY_DATE_HEADER", False)
-    monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+    monkeypatch.delenv("GMAIL_TIMEZONE", raising=False)
     calendar = _calendar_service("Asia/Jerusalem")
     service = _reply_quote_service(_API_STAMPED_THREAD)
 
@@ -2888,7 +2888,7 @@ async def test_no_time_zone_lookup_when_draft_has_no_date_and_no_quote(
 
 @pytest.mark.asyncio
 async def test_forward_date_uses_display_time_zone(monkeypatch):
-    monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+    monkeypatch.delenv("GMAIL_TIMEZONE", raising=False)
     mock_service = _mock_gmail_service()
     mock_service.users().messages().get().execute.return_value = {
         "payload": {

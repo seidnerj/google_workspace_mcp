@@ -52,7 +52,7 @@ from core.file_limits import (
 )
 from core.gcs_attachment_storage import gcs_files_enabled
 from core.config import (
-    get_gmail_display_timezone,
+    get_gmail_timezone,
     get_transport_mode,
     is_extended_name_lookup_enabled,
 )
@@ -1333,18 +1333,19 @@ async def _resolve_display_timezone(
     It sets the offset of an outgoing message's Date header (see
     ``_outgoing_date``) and, as Gmail web does, shows a quoted or forwarded
     message's time in the reader's own zone. Sources, in order:
-    GMAIL_DISPLAY_TIMEZONE, then the account's Google Calendar time zone
+    GMAIL_TIMEZONE (or its deprecated alias GMAIL_DISPLAY_TIMEZONE, see
+    ``get_gmail_timezone``), then the account's Google Calendar time zone
     setting. When neither is available the zone is None (no Date header is
     written and a quoted Date keeps its own offset, the pre-feature behavior)
     and the returned note says why and how to fix it.
     """
-    configured = get_gmail_display_timezone()
+    configured = get_gmail_timezone()
     if configured:
         try:
             return ZoneInfo(configured), ""
         except (ZoneInfoNotFoundError, ValueError):
             logger.warning(
-                "Ignoring GMAIL_DISPLAY_TIMEZONE=%r: not an IANA time zone",
+                "Ignoring GMAIL_TIMEZONE=%r: not an IANA time zone",
                 configured,
             )
     if calendar_service is None:
@@ -1353,7 +1354,7 @@ async def _resolve_display_timezone(
             "this message's Date header in an offset of its choosing and any quoted "
             "or forwarded time is shown in its sender's time zone. "
             f"Grant {CALENDAR_READONLY_SCOPE} (enable the 'calendar' tool and "
-            f"{_reauth_instruction()}), or set GMAIL_DISPLAY_TIMEZONE to an IANA "
+            f"{_reauth_instruction()}), or set GMAIL_TIMEZONE to an IANA "
             "zone such as 'Europe/London'."
         )
     try:
@@ -1367,7 +1368,7 @@ async def _resolve_display_timezone(
             "\n\n[Heads up] Your Google Calendar time zone could not be read "
             f"({e}), so Gmail stamps this message's Date header in an offset of its "
             "choosing and any quoted or forwarded time is shown in its sender's "
-            "time zone. Set GMAIL_DISPLAY_TIMEZONE to an IANA zone such as "
+            "time zone. Set GMAIL_TIMEZONE to an IANA zone such as "
             "'Europe/London' to avoid the lookup."
         )
 

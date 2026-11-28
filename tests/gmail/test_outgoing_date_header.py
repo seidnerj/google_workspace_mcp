@@ -74,9 +74,9 @@ def _drafts(service):
 
 async def _send(monkeypatch, *, env, calendar_service=None):
     if env is None:
-        monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+        monkeypatch.delenv("GMAIL_TIMEZONE", raising=False)
     else:
-        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", env)
+        monkeypatch.setenv("GMAIL_TIMEZONE", env)
     service = _mock_gmail_service()
     service.users().messages().send().execute.return_value = {"id": "sent1"}
     result = await _unwrap(send_gmail_message)(
@@ -92,7 +92,7 @@ async def _send(monkeypatch, *, env, calendar_service=None):
 
 
 async def _draft(monkeypatch, tool, **extra):
-    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "Asia/Jerusalem")
+    monkeypatch.setenv("GMAIL_TIMEZONE", "Asia/Jerusalem")
     service = _mock_gmail_service()
     _drafts(service).create.return_value.execute.return_value = {"id": "r1"}
     _drafts(service).update.return_value.execute.return_value = {"id": "r1"}
@@ -175,13 +175,13 @@ async def test_send_without_a_zone_leaves_date_to_gmail_and_says_so(monkeypatch)
 
     assert parsed["Date"] is None
     assert "Date header" in result
-    assert "GMAIL_DISPLAY_TIMEZONE" in result
+    assert "GMAIL_TIMEZONE" in result
 
 
 @pytest.mark.asyncio
 async def test_forward_send_is_dated_in_the_owner_zone(monkeypatch):
     _freeze(monkeypatch, WINTER)
-    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "Asia/Jerusalem")
+    monkeypatch.setenv("GMAIL_TIMEZONE", "Asia/Jerusalem")
     service = create_mock_service(create_mock_message(text_body="Body"))
 
     await _forward_gmail_message_impl(

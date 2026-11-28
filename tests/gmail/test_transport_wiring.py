@@ -341,7 +341,7 @@ class TestApiPathByteIdentical:
         """env=api: result must be exactly 'Email sent! Message ID: <id>'."""
         _patch_transport(monkeypatch, "api", None, "")
         # A configured zone keeps the result free of the time zone fallback note.
-        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
+        monkeypatch.setenv("GMAIL_TIMEZONE", "UTC")
 
         svc = _gmail_service(sent_id="exact-001")
         result = await _unwrap(send_gmail_message)(
@@ -361,7 +361,7 @@ class TestApiPathByteIdentical:
         """env=api: forward result must be exactly 'Email forwarded! Message ID: <id>'."""
         _patch_transport(monkeypatch, "api", None, "")
         # A configured zone keeps the result free of the time zone fallback note.
-        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
+        monkeypatch.setenv("GMAIL_TIMEZONE", "UTC")
 
         svc = _forward_service(sent_id="fwd-exact-001")
         result = await _forward_gmail_message_impl(
@@ -488,7 +488,7 @@ class TestApiPathWithAttachments:
 
         _patch_transport(monkeypatch, "api", None, "")
         # A configured zone keeps the result free of the time zone fallback note.
-        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
+        monkeypatch.setenv("GMAIL_TIMEZONE", "UTC")
 
         svc = _gmail_service(sent_id="attach-001")
 

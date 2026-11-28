@@ -318,7 +318,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - For a normal reply, pass `thread_id` and omit `in_reply_to` and `references`. The server targets the latest non-draft message outside Trash and Spam with an RFC `Message-ID` and derives both RFC reply headers through it. When every message in the thread is in Trash or Spam there is nothing to reply to (as in Gmail web), so the call fails; restore a message or pass its `Message-ID` as `in_reply_to`.
 - Set `in_reply_to` only when deliberately replying to a specific older message. Use that message's RFC `Message-ID` header, not its Gmail API message ID; `references` can still be omitted and derived automatically.
 - Keep the subject consistent with the thread, normally prefixed with `Re: `.
-- The quoted original's "On <date>, X wrote:" time (and a forward's `Date:` line) is shown in the account owner's time zone: `GMAIL_DISPLAY_TIMEZONE` when set, else the Google Calendar time zone setting. Without either, the sender's Date offset is kept and the result carries a note.
+- The quoted original's "On <date>, X wrote:" time (and a forward's `Date:` line) is shown in the account owner's time zone: `GMAIL_TIMEZONE` when set (the deprecated `GMAIL_DISPLAY_TIMEZONE` is still read), else the Google Calendar time zone setting. Without either, the sender's Date offset is kept and the result carries a note.
 - Sent and forwarded messages (and, by default, drafts) carry a `Date` header in that same zone, so recipients see the owner's offset. Without a zone, Gmail stamps the Date in an offset of its choosing and the result carries a note.
 
 ### Pagination
