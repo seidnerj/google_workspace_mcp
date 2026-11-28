@@ -220,3 +220,27 @@ async def test_drafts_omit_date_when_switched_off(monkeypatch, tool):
     parsed = await _draft(monkeypatch, tool, **extra)
 
     assert parsed["Date"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env", "calendar_zone", "expected"),
+    [
+        ("Asia/Jerusalem", None, "Gmail time zone Asia/Jerusalem, from GMAIL_TIMEZONE"),
+        (
+            None,
+            "Europe/Paris",
+            "Gmail time zone Europe/Paris, from the Calendar time zone setting",
+        ),
+    ],
+    ids=["env", "calendar"],
+)
+async def test_resolved_zone_and_its_source_are_logged(
+    monkeypatch, caplog, env, calendar_zone, expected
+):
+    """The log says which zone set the Date offset, to diagnose a wrong one."""
+    calendar = _calendar_service(calendar_zone) if calendar_zone else None
+    with caplog.at_level("INFO", logger="gmail.gmail_tools"):
+        await _send(monkeypatch, env=env, calendar_service=calendar)
+
+    assert expected in caplog.text

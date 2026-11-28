@@ -1343,7 +1343,9 @@ async def _resolve_display_timezone(
     configured = get_gmail_timezone()
     if configured:
         try:
-            return ZoneInfo(configured), ""
+            zone = ZoneInfo(configured)
+            logger.info("Gmail time zone %s, from GMAIL_TIMEZONE", zone)
+            return zone, ""
         except (ZoneInfoNotFoundError, ValueError):
             logger.warning(
                 "Ignoring GMAIL_TIMEZONE=%r: not an IANA time zone",
@@ -1362,7 +1364,9 @@ async def _resolve_display_timezone(
         setting = await asyncio.to_thread(
             calendar_service.settings().get(setting="timezone").execute
         )
-        return ZoneInfo(setting["value"]), ""
+        zone = ZoneInfo(setting["value"])
+        logger.info("Gmail time zone %s, from the Calendar time zone setting", zone)
+        return zone, ""
     except Exception as e:
         logger.warning("Could not read the Calendar time zone setting: %s", e)
         return None, (
