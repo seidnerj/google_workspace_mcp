@@ -4,7 +4,7 @@ MCP tools for Gmail message search, sending, drafting, labels, and filters. All 
 
 ## Contents
 - Search & Read: search_gmail_messages, get_gmail_message_content, get_gmail_messages_content_batch, get_gmail_thread_content, get_gmail_threads_content_batch, get_gmail_attachment_content
-- Send & Draft: send_gmail_message, draft_gmail_message
+- Send & Draft: send_gmail_message, draft_gmail_message, list_gmail_drafts, get_gmail_draft, update_gmail_draft, send_gmail_draft, delete_gmail_draft
 - Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels
 - Filter Management: list_gmail_filters, manage_gmail_filter
 - Tips
@@ -117,7 +117,7 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
-| quote_original | boolean | no | false | Include the message being replied to as a quoted original (requires thread_id) |
+| quote_original | boolean | no | quote on replies | Include the message being replied to as a quoted original (requires thread_id); pass false to leave it out |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
@@ -149,10 +149,73 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | attachments | array | no | | Same format as send |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
-| quote_original | boolean | no | false | Include original message as quoted reply (requires thread_id) |
+| quote_original | boolean | no | quote on replies | Include original message as quoted reply (requires thread_id); pass false to leave it out |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
+
+### list_gmail_drafts
+List drafts, newest first, with draft ID, message ID, thread ID, To, Cc, subject, date and snippet. Use the draft ID (not the message ID) with the other draft tools.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| query | string | no | | Gmail search query to filter drafts (same operators as search) |
+| page_size | integer | no | 10 | 1 to 500 |
+| page_token | string | no | | From a previous call's result |
+
+### get_gmail_draft
+Read one draft: headers (including Bcc), thread ID, body and attachments. Attachments are listed with the draft's current message ID for get_gmail_attachment_content.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | |
+| body_format | string | no | "text" | "text" or "html" |
+| include_links | boolean | no | false | Append HTML links missing from the text output |
+
+### update_gmail_draft
+Replace a draft's entire content, keeping its draft ID. Takes the same inputs as draft_gmail_message and builds the same message; anything not passed again (recipients, attachments) is dropped. Gmail assigns a new message ID on each update. Threading is kept: when thread_id is omitted and the draft is a reply (it has an In-Reply-To header), the update reuses its thread ID, In-Reply-To and References (and quotes the original by default, as on a reply). An explicit thread_id, in_reply_to or references wins; a non-reply draft stays standalone; forwards are never threaded.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| draft_id | string | yes | | Draft to replace |
+| subject | string | conditional | | Required for a new draft. Optional when replying with thread_id (inherited) or forwarding (defaults to "Fwd: <original subject>") |
+| body | string | conditional | | Required unless forwarding, where it is an optional note prepended above the original |
+| body_format | string | no | "plain" | "plain" or "html" |
+| direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
+| forward_message_id | string | no | | Gmail message ID to save a forward of as a draft; reply and signature options do not apply |
+| include_forwarded_attachments | boolean | no | true | Carry over the original's attachments; ignored unless forward_message_id is set |
+| user_google_email | string | yes | | |
+| to | string | no | | Can be empty for drafts, including forwards; a reply draft fills it from the thread |
+| cc | string | no | | |
+| bcc | string | no | | |
+| from_name | string | no | | Display name |
+| from_email | string | no | Gmail default | Send As alias; when omitted, resolves `isDefault`, then `isPrimary`, then the first Send-As entry, and finally the authenticated email if no usable entry is available |
+| thread_id | string | no | | For reply drafts; defaults to its latest non-draft, non-trash message with an RFC `Message-ID` |
+| in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit for the latest eligible message |
+| references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
+| attachments | array | no | | Same format as send |
+| include_signature | boolean | no | true | Append Gmail signature if available |
+| reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
+| quote_original | boolean | no | quote on replies | Include original message as quoted reply (requires thread_id); pass false to leave it out |
+| priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
+
+### send_gmail_draft
+Send an existing draft immediately, exactly as saved. Gmail removes the draft, so its ID stops working. Requires both the gmail.compose and gmail.send scopes; always sent through the Gmail API, even with `GMAIL_SEND_TRANSPORT=smtp`.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | |
+
+### delete_gmail_draft
+Permanently delete a draft. It does not go to Trash and cannot be recovered.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | |
 
 ---
 
@@ -272,6 +335,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 ### Drafts vs Send
 - Use `draft_gmail_message` when you want the user to review before sending. It supports `include_signature` (auto-appends Gmail signature) and `quote_original` (includes quoted reply text).
 - Use `send_gmail_message` for immediate delivery.
+- Once a draft exists, finish it with the draft tools: `update_gmail_draft` to change it, `send_gmail_draft` to send it, `delete_gmail_draft` to discard it. Sending the same content with `send_gmail_message` leaves the draft behind as a stale duplicate.
 - To forward, pass `forward_message_id` to either tool; the original subject, quoted body and (by default) attachments are carried over, and `body` becomes an optional note.
 
 ### Attachments

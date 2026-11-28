@@ -54,6 +54,7 @@ from gmail.gmail_send_transport import dispatch_transmit, resolve_effective_tran
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
+    check_path_segment,
     handle_http_errors,
     validate_file_path,
     UserInputError,
@@ -2169,10 +2170,12 @@ async def _fetch_search_result_headers(
 
 
 def _extract_search_metadata(message: Dict[str, Any]) -> Dict[str, str]:
-    """Return a metadata fetch's headers, plus its label IDs under ``Labels`` if any."""
+    """Return a metadata fetch's headers, plus ``Labels`` and ``Snippet`` if present."""
     metadata = _extract_headers(message.get("payload") or {}, GMAIL_METADATA_HEADERS)
     if label_ids := message.get("labelIds"):
         metadata["Labels"] = ", ".join(label_ids)
+    if snippet := message.get("snippet"):
+        metadata["Snippet"] = snippet
     return metadata
 
 
@@ -2582,6 +2585,32 @@ async def get_gmail_message_content(
         .execute
     )
 
+    content_lines.extend(
+        await _render_body_and_attachment_lines(
+            service,
+            message_full,
+            message_id,
+            body_format,
+            include_headers,
+            include_links,
+        )
+    )
+    return "\n".join(content_lines)
+
+
+async def _render_body_and_attachment_lines(
+    service,
+    message_full: Dict[str, Any],
+    message_id: str,
+    body_format: Literal["text", "html"],
+    include_headers: bool,
+    include_links: bool,
+) -> List[str]:
+    """Render a format='full' message's BODY and ATTACHMENTS sections.
+
+    Shared by get_gmail_message_content and get_gmail_draft. ``message_id`` is
+    the ID the attachment download hints name; for a draft, its current message.
+    """
     # Large bodies sit behind an attachmentId instead of inline data.
     body_errors = await fetch_attachment_backed_bodies(service, [message_full])
 
@@ -2602,24 +2631,23 @@ async def get_gmail_message_content(
     attached = _render_attached_messages(
         payload, body_format, include_headers, include_links
     )
-    content_lines.append(
+    lines = [
         f"\n--- BODY ---\n{body_data or '[No text/plain body found]'}"
         f"{_body_fetch_note(body_errors)}{attached}"
-    )
+    ]
 
     # Add attachment information if present
     if attachments:
-        content_lines.append("\n--- ATTACHMENTS ---")
+        lines.append("\n--- ATTACHMENTS ---")
         for attachment_index, att in enumerate(attachments):
             size_kb = att["size"] / 1024
-            content_lines.append(
+            lines.append(
                 f"{attachment_index + 1}. {att['filename']} ({att['mimeType']}, {size_kb:.1f} KB){' [in attached message]' if att.get('inAttachedMessage') else ''}\n"
                 f"   Attachment ID: {att['attachmentId']}\n"
                 f"   Use get_gmail_attachment_content(message_id='{message_id}', "
                 f"attachment_id='{att['attachmentId']}', attachment_index={attachment_index}) to download"
             )
-
-    return "\n".join(content_lines)
+    return lines
 
 
 @server.tool(
@@ -3308,8 +3336,11 @@ async def send_gmail_message(
     was scheduled. For "prepare now, deliver later", create a draft with
     draft_gmail_message. An external scheduler must retain the message data to
     create and send a new message via send_gmail_message at the chosen time, or
-    call users.drafts.send with the draft ID returned by draft_gmail_message.
+    call send_gmail_draft with the draft ID returned by draft_gmail_message.
     Alternatively, let the user schedule that draft in the Gmail UI.
+
+    When a draft of this message already exists, send it with send_gmail_draft
+    instead of calling this tool, which would leave the draft behind.
 
     Args:
         to (str): Recipient email address.
@@ -3680,6 +3711,26 @@ async def send_gmail_message(
     )
 
 
+async def _save_draft(
+    service, draft_id: Optional[str], message: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Create a draft, or replace draft ``draft_id``'s message when it is set.
+
+    Both calls are retried on transient errors: create follows the existing
+    draft path, and update is idempotent (it replaces the whole message).
+    """
+    drafts = service.users().drafts()
+    if draft_id is None:
+        request = drafts.create(userId="me", body={"message": message})
+    else:
+        request = drafts.update(
+            userId="me", id=draft_id, body={"id": draft_id, "message": message}
+        )
+    return await asyncio.to_thread(
+        request.execute, num_retries=GOOGLE_API_WRITE_RETRIES
+    )
+
+
 # Internal implementation function for testing
 async def _forward_gmail_message_impl(
     service,
@@ -3698,10 +3749,13 @@ async def _forward_gmail_message_impl(
     as_draft: bool = False,
     attachments: Optional[List[Dict[str, Any]]] = None,
     priority: MessagePriority = "normal",
+    draft_id: Optional[str] = None,
 ) -> str:
     """Build a forward of an existing Gmail message and send it or save it as a draft.
 
-    Shared by the forward paths of send_gmail_message and draft_gmail_message. An
+    Shared by the forward paths of send_gmail_message, draft_gmail_message and
+    update_gmail_draft. With ``as_draft``, a ``draft_id`` replaces that existing
+    draft instead of creating a new one. An
     explicit ``subject`` overrides the auto-derived 'Fwd: <original subject>'.
     ``direction`` sets the base text direction of the prepended note ('auto'
     detects it from the note text).
@@ -3852,15 +3906,11 @@ async def _forward_gmail_message_impl(
     )
 
     if as_draft:
-        created_draft = await asyncio.to_thread(
-            service.users()
-            .drafts()
-            .create(userId="me", body={"message": {"raw": raw_message}})
-            .execute,
-            num_retries=GOOGLE_API_WRITE_RETRIES,
+        saved_draft = await _save_draft(service, draft_id, {"raw": raw_message})
+        verb = "created" if draft_id is None else "updated"
+        return (
+            f"Forward draft {verb}{attachment_info}! Draft ID: {saved_draft.get('id')}"
         )
-        draft_id = created_draft.get("id")
-        return f"Forward draft created{attachment_info}! Draft ID: {draft_id}"
 
     return await dispatch_transmit(
         service,
@@ -3879,6 +3929,105 @@ async def _forward_gmail_message_impl(
         attachment_info=attachment_info,
         trailing_note="",
     )
+
+
+# Inputs shared by draft_gmail_message and update_gmail_draft, so the two tools
+# advertise identical parameters: an update replaces the draft with exactly what
+# draft_gmail_message would have built from the same arguments.
+_DraftSubject = Annotated[
+    Optional[str],
+    Field(
+        description="Email subject. Required for a new draft. Optional when replying with thread_id (inherits the parent message's subject, adding 'Re:' only if absent) or when forwarding (then defaults to 'Fwd: <original subject>').",
+    ),
+]
+_DraftBody = Annotated[
+    Optional[str],
+    Field(
+        description="Email body. Required unless forwarding, where it becomes an optional note prepended above the quoted original.",
+    ),
+]
+_DraftBodyFormat = Annotated[
+    Literal["plain", "html"],
+    Field(
+        description="Email body format. Use 'plain' for plaintext or 'html' for HTML content. With 'html', write real markup; an entity-escaped body ('&lt;div&gt;') is rejected.",
+    ),
+]
+_DraftForwardMessageId = Annotated[
+    Optional[str],
+    Field(
+        description="Set to a Gmail message ID to save a forward of that message as a draft for review. The original subject, body, and (optionally) attachments are carried over; 'body' becomes an optional note prepended to the forward.",
+    ),
+]
+_DraftIncludeForwardedAttachments = Annotated[
+    bool,
+    Field(
+        description="When forwarding, whether to include the original message's attachments. Ignored unless forward_message_id is set.",
+    ),
+]
+_DraftTo = Annotated[
+    Optional[str],
+    Field(
+        description="Optional recipient email address.",
+    ),
+]
+_DraftCc = Annotated[Optional[str], Field(description="Optional CC email address.")]
+_DraftBcc = Annotated[Optional[str], Field(description="Optional BCC email address.")]
+_DraftFromName = Annotated[
+    Optional[str],
+    Field(
+        description="Optional sender display name (e.g., 'Peter Hartree'). If provided, the From header will be formatted as 'Name <email>'.",
+    ),
+]
+_DraftFromEmail = Annotated[
+    Optional[str],
+    Field(
+        description="Optional 'Send As' alias email address. Must be configured in Gmail settings (Settings > Accounts > Send mail as). If not provided, uses the account's default Send As address, falling back to the authenticated user's email when Gmail returns no usable Send-As entry or settings access is not authorized.",
+    ),
+]
+_DraftThreadId = Annotated[
+    Optional[str],
+    Field(
+        description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
+    ),
+]
+_DraftInReplyTo = Annotated[
+    Optional[str],
+    Field(
+        description="Optional RFC Message-ID to explicitly reply to a specific message (e.g., '<message123@gmail.com>'). Omit to reply to the latest eligible message in thread_id.",
+    ),
+]
+_DraftReferences = Annotated[
+    Optional[str],
+    Field(
+        description="Optional Message-ID ancestry chain. Normally omit when thread_id is provided; the server derives the chain through the selected reply target.",
+    ),
+]
+_DraftAttachments = Annotated[
+    Optional[DictList],
+    Field(
+        description="Optional list of attachments. Each can have: 'url' (fetch from URL — works with MCP attachment URLs from get_drive_file_download_url / get_gmail_attachment_content), OR 'path' (file path, auto-encodes), OR 'content' (standard base64, not urlsafe) + 'filename'. Optional 'mime_type'. Optional 'content_id' (string) makes the attachment inline-rendered: it lands in a multipart/related part with `Content-ID: <content_id>` and `Content-Disposition: inline`, and the HTML body can reference it via `<img src=\"cid:<content_id>\">` (RFC 2392). Without `content_id` the attachment is a regular multipart/mixed attachment.",
+    ),
+]
+_DraftIncludeSignature = Annotated[
+    bool,
+    Field(
+        description="Whether to append the Gmail signature from Settings > Signature when available. Defaults to true.",
+    ),
+]
+_DraftDirection = Annotated[TextDirection, Field(description=DIRECTION_DESCRIPTION)]
+_DraftQuoteOriginal = Annotated[
+    Optional[bool],
+    Field(
+        description="Whether to include the original message as a quoted reply, as Gmail web does. Only has an effect when thread_id is provided. Omit to quote (the default for replies); pass false to draft the reply without the quote.",
+    ),
+]
+_DraftReplyAll = Annotated[
+    bool,
+    Field(
+        description="Whether to derive reply-all recipients from the thread: To = the sender being replied to, Cc = the other participants, excluding the authenticated account and from_email. Requires thread_id. Explicit to/cc win; when cc is omitted the sender being replied to is added to the derived Cc if they are not already in To. Defaults to false.",
+    ),
+]
+_DraftPriority = Annotated[MessagePriority, Field(description=PRIORITY_DESCRIPTION)]
 
 
 @server.tool(
@@ -3913,108 +4062,25 @@ async def draft_gmail_message(
     user_google_email: str,
     *,
     people_service=None,
-    subject: Annotated[
-        Optional[str],
-        Field(
-            description="Email subject. Required for a new draft. Optional when replying with thread_id (inherits the parent message's subject, adding 'Re:' only if absent) or when forwarding (then defaults to 'Fwd: <original subject>').",
-        ),
-    ] = None,
-    body: Annotated[
-        Optional[str],
-        Field(
-            description="Email body. Required unless forwarding, where it becomes an optional note prepended above the quoted original.",
-        ),
-    ] = None,
-    body_format: Annotated[
-        Literal["plain", "html"],
-        Field(
-            description="Email body format. Use 'plain' for plaintext or 'html' for HTML content. With 'html', write real markup; an entity-escaped body ('&lt;div&gt;') is rejected.",
-        ),
-    ] = "plain",
-    forward_message_id: Annotated[
-        Optional[str],
-        Field(
-            description="Set to a Gmail message ID to save a forward of that message as a draft for review. The original subject, body, and (optionally) attachments are carried over; 'body' becomes an optional note prepended to the forward.",
-        ),
-    ] = None,
-    include_forwarded_attachments: Annotated[
-        bool,
-        Field(
-            description="When forwarding, whether to include the original message's attachments. Ignored unless forward_message_id is set.",
-        ),
-    ] = True,
-    to: Annotated[
-        Optional[str],
-        Field(
-            description="Optional recipient email address.",
-        ),
-    ] = None,
-    cc: Annotated[
-        Optional[str], Field(description="Optional CC email address.")
-    ] = None,
-    bcc: Annotated[
-        Optional[str], Field(description="Optional BCC email address.")
-    ] = None,
-    from_name: Annotated[
-        Optional[str],
-        Field(
-            description="Optional sender display name (e.g., 'Peter Hartree'). If provided, the From header will be formatted as 'Name <email>'.",
-        ),
-    ] = None,
-    from_email: Annotated[
-        Optional[str],
-        Field(
-            description="Optional 'Send As' alias email address. Must be configured in Gmail settings (Settings > Accounts > Send mail as). If not provided, uses the account's default Send As address, falling back to the authenticated user's email when Gmail returns no usable Send-As entry or settings access is not authorized.",
-        ),
-    ] = None,
-    thread_id: Annotated[
-        Optional[str],
-        Field(
-            description="Optional Gmail thread ID to reply within. When in_reply_to is omitted, replies to the latest non-draft, non-trash message with an RFC Message-ID.",
-        ),
-    ] = None,
-    in_reply_to: Annotated[
-        Optional[str],
-        Field(
-            description="Optional RFC Message-ID to explicitly reply to a specific message (e.g., '<message123@gmail.com>'). Omit to reply to the latest eligible message in thread_id.",
-        ),
-    ] = None,
-    references: Annotated[
-        Optional[str],
-        Field(
-            description="Optional Message-ID ancestry chain. Normally omit when thread_id is provided; the server derives the chain through the selected reply target.",
-        ),
-    ] = None,
-    attachments: Annotated[
-        Optional[DictList],
-        Field(
-            description="Optional list of attachments. Each can have: 'url' (fetch from URL — works with MCP attachment URLs from get_drive_file_download_url / get_gmail_attachment_content), OR 'path' (file path, auto-encodes), OR 'content' (standard base64, not urlsafe) + 'filename'. Optional 'mime_type'. Optional 'content_id' (string) makes the attachment inline-rendered: it lands in a multipart/related part with `Content-ID: <content_id>` and `Content-Disposition: inline`, and the HTML body can reference it via `<img src=\"cid:<content_id>\">` (RFC 2392). Without `content_id` the attachment is a regular multipart/mixed attachment.",
-        ),
-    ] = None,
-    include_signature: Annotated[
-        bool,
-        Field(
-            description="Whether to append the Gmail signature from Settings > Signature when available. Defaults to true.",
-        ),
-    ] = True,
-    direction: Annotated[
-        TextDirection, Field(description=DIRECTION_DESCRIPTION)
-    ] = "auto",
-    quote_original: Annotated[
-        Optional[bool],
-        Field(
-            description="Whether to include the original message as a quoted reply, as Gmail web does. Only has an effect when thread_id is provided. Omit to quote (the default for replies); pass false to draft the reply without the quote.",
-        ),
-    ] = None,
-    reply_all: Annotated[
-        bool,
-        Field(
-            description="Whether to derive reply-all recipients from the thread: To = the sender being replied to, Cc = the other participants, excluding the authenticated account and from_email. Requires thread_id. Explicit to/cc win; when cc is omitted the sender being replied to is added to the derived Cc if they are not already in To. Defaults to false.",
-        ),
-    ] = False,
-    priority: Annotated[
-        MessagePriority, Field(description=PRIORITY_DESCRIPTION)
-    ] = "normal",
+    subject: _DraftSubject = None,
+    body: _DraftBody = None,
+    body_format: _DraftBodyFormat = "plain",
+    forward_message_id: _DraftForwardMessageId = None,
+    include_forwarded_attachments: _DraftIncludeForwardedAttachments = True,
+    to: _DraftTo = None,
+    cc: _DraftCc = None,
+    bcc: _DraftBcc = None,
+    from_name: _DraftFromName = None,
+    from_email: _DraftFromEmail = None,
+    thread_id: _DraftThreadId = None,
+    in_reply_to: _DraftInReplyTo = None,
+    references: _DraftReferences = None,
+    attachments: _DraftAttachments = None,
+    include_signature: _DraftIncludeSignature = True,
+    direction: _DraftDirection = "auto",
+    quote_original: _DraftQuoteOriginal = None,
+    reply_all: _DraftReplyAll = False,
+    priority: _DraftPriority = "normal",
 ) -> str:
     """
     Creates a draft email in the user's Gmail account. Supports new, reply, and forward
@@ -4032,8 +4098,13 @@ async def draft_gmail_message(
     scheduled. To deliver at a chosen time, create a draft with
     draft_gmail_message. An external scheduler must retain the message data to
     create and send a new message via send_gmail_message then, or call
-    users.drafts.send with the draft ID returned by draft_gmail_message.
+    send_gmail_draft with the draft ID returned by draft_gmail_message.
     Alternatively, let the user schedule the draft in the Gmail UI.
+
+    The rest of the draft lifecycle: list_gmail_drafts and get_gmail_draft read
+    drafts, update_gmail_draft replaces one, send_gmail_draft sends it and
+    delete_gmail_draft removes it. Send an approved draft with send_gmail_draft
+    rather than send_gmail_message, which would leave the draft behind.
 
     Args:
         user_google_email (str): The user's Google email address. Required for authentication.
@@ -4145,6 +4216,66 @@ async def draft_gmail_message(
             body="FYI - see below."
         )
     """
+    return await _compose_draft(
+        service,
+        people_service,
+        user_google_email,
+        None,
+        subject=subject,
+        body=body,
+        body_format=body_format,
+        forward_message_id=forward_message_id,
+        include_forwarded_attachments=include_forwarded_attachments,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        from_name=from_name,
+        from_email=from_email,
+        thread_id=thread_id,
+        in_reply_to=in_reply_to,
+        references=references,
+        attachments=attachments,
+        include_signature=include_signature,
+        direction=direction,
+        quote_original=quote_original,
+        reply_all=reply_all,
+        priority=priority,
+    )
+
+
+async def _compose_draft(
+    service,
+    people_service,
+    user_google_email: str,
+    draft_id: Optional[str],
+    *,
+    subject: _DraftSubject,
+    body: _DraftBody,
+    body_format: _DraftBodyFormat,
+    forward_message_id: _DraftForwardMessageId,
+    include_forwarded_attachments: _DraftIncludeForwardedAttachments,
+    to: _DraftTo,
+    cc: _DraftCc,
+    bcc: _DraftBcc,
+    from_name: _DraftFromName,
+    from_email: _DraftFromEmail,
+    thread_id: _DraftThreadId,
+    in_reply_to: _DraftInReplyTo,
+    references: _DraftReferences,
+    attachments: _DraftAttachments,
+    include_signature: _DraftIncludeSignature,
+    direction: _DraftDirection,
+    quote_original: _DraftQuoteOriginal,
+    reply_all: _DraftReplyAll,
+    priority: _DraftPriority,
+) -> str:
+    """Build a draft from draft_gmail_message's inputs and save it.
+
+    ``draft_id`` None creates a new draft (draft_gmail_message); a draft ID
+    replaces that draft's whole message (update_gmail_draft). Both tools share
+    this so an update builds exactly what a fresh draft would.
+    """
+    log_tag = "draft_gmail_message" if draft_id is None else "update_gmail_draft"
     _reject_entity_escaped_html_body(body, body_format)
 
     if forward_message_id:
@@ -4159,7 +4290,7 @@ async def draft_gmail_message(
         )
         from_name = from_name or sender_display_name or None
         logger.info(
-            f"[draft_gmail_message] Drafting forward of message '{forward_message_id}' for '{user_google_email}'"
+            f"[{log_tag}] Drafting forward of message '{forward_message_id}' for '{user_google_email}'"
         )
         return await _forward_gmail_message_impl(
             service=service,
@@ -4178,6 +4309,7 @@ async def draft_gmail_message(
             direction=direction,
             as_draft=True,
             priority=priority,
+            draft_id=draft_id,
         )
 
     if body is None or (not thread_id and not (subject or "").strip()):
@@ -4195,7 +4327,7 @@ async def draft_gmail_message(
         )
 
     logger.info(
-        f"[draft_gmail_message] Invoked. Email: '{user_google_email}', subject_len={len(subject) if subject else 0}"
+        f"[{log_tag}] Invoked. Email: '{user_google_email}', subject_len={len(subject) if subject else 0}"
     )
 
     # Prepare the email message. An explicit alias needs no settings lookup when
@@ -4320,26 +4452,487 @@ async def draft_gmail_message(
             f"{details}"
         )
 
-    # Create a draft instead of sending. Gmail requires message.threadId plus
+    # Save a draft instead of sending. Gmail requires message.threadId plus
     # RFC-compliant In-Reply-To/References headers to add a draft to a thread.
     # If we could not derive the headers, fall back to an unthreaded draft
     # instead of sending an invalid thread request.
-    draft_body = {"message": {"raw": raw_message}}
+    message = {"raw": raw_message}
     if thread_id and in_reply_to and references:
-        draft_body["message"]["threadId"] = thread_id
+        message["threadId"] = thread_id
 
-    # Create the draft
-    created_draft = await asyncio.to_thread(
-        service.users().drafts().create(userId="me", body=draft_body).execute,
-        num_retries=GOOGLE_API_WRITE_RETRIES,
-    )
-    draft_id = created_draft.get("id")
+    saved_draft = await _save_draft(service, draft_id, message)
     attachment_info = _format_attachment_result(
         attached_count, requested_attachment_count
     )
+    verb = "created" if draft_id is None else "updated"
     return (
-        f"Draft created{attachment_info}! Draft ID: {draft_id}{name_note}{quote_note}"
+        f"Draft {verb}{attachment_info}! Draft ID: {saved_draft.get('id')}"
+        f"{name_note}{quote_note}"
     )
+
+
+@server.tool(
+    title="Update Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("update_gmail_draft", service_type="gmail")
+@require_multiple_services(
+    [
+        {
+            "service_type": "gmail",
+            "scopes": GMAIL_COMPOSE_SCOPE,
+            "param_name": "service",
+        },
+        {
+            "service_type": "people",
+            "scopes": "contacts_read",
+            "param_name": "people_service",
+            # Optional: a missing contacts scope degrades to bare-address drafts
+            # (pre-feature behavior) with a note in the result, never a hard failure.
+            "optional": True,
+        },
+    ]
+)
+async def update_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(
+            description="ID of the draft to replace, as returned by draft_gmail_message or list_gmail_drafts (a draft ID, not its message ID).",
+        ),
+    ],
+    *,
+    people_service=None,
+    subject: _DraftSubject = None,
+    body: _DraftBody = None,
+    body_format: _DraftBodyFormat = "plain",
+    forward_message_id: _DraftForwardMessageId = None,
+    include_forwarded_attachments: _DraftIncludeForwardedAttachments = True,
+    to: _DraftTo = None,
+    cc: _DraftCc = None,
+    bcc: _DraftBcc = None,
+    from_name: _DraftFromName = None,
+    from_email: _DraftFromEmail = None,
+    thread_id: _DraftThreadId = None,
+    in_reply_to: _DraftInReplyTo = None,
+    references: _DraftReferences = None,
+    attachments: _DraftAttachments = None,
+    include_signature: _DraftIncludeSignature = True,
+    direction: _DraftDirection = "auto",
+    quote_original: _DraftQuoteOriginal = None,
+    reply_all: _DraftReplyAll = False,
+    priority: _DraftPriority = "normal",
+) -> str:
+    """
+    Replaces the entire content of an existing Gmail draft, keeping its draft ID.
+
+    Takes exactly the inputs of draft_gmail_message and builds the same message
+    from them, then saves it over the draft instead of creating a new one. This
+    is a full replacement, not a patch: anything not passed again is gone,
+    including recipients and attachments. Read the current content first with
+    get_gmail_draft when you only mean to change part of it. Gmail gives the
+    draft a new message ID on every update.
+
+    Threading is the one exception. When thread_id is omitted and the draft is
+    a reply (it carries an In-Reply-To header), the update keeps it in its
+    thread: the draft's thread ID, In-Reply-To and References are reused, so
+    the update behaves as if they had been passed, including the default
+    quote of the message being replied to (pass quote_original=false to leave
+    it out). An explicit thread_id, in_reply_to or references wins, and a
+    draft that is not a reply stays standalone. Forwards are never threaded.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required for authentication.
+        draft_id (str): ID of the draft to replace.
+        All other arguments: identical to draft_gmail_message.
+
+    Returns:
+        str: Confirmation with the draft ID, which stays the same, and a note
+            when the draft's existing thread was kept.
+    """
+    draft_id = check_path_segment(draft_id, "draft_id")
+    kept_thread_note = ""
+    if thread_id is None and not forward_message_id:
+        existing = await _existing_draft_reply_headers(service, draft_id)
+        if existing:
+            thread_id = existing["thread_id"]
+            in_reply_to = in_reply_to or existing["in_reply_to"]
+            references = references or existing["references"] or None
+            kept_thread_note = (
+                f"\nKept the draft in its existing thread {thread_id}; "
+                "pass thread_id to move it."
+            )
+    result = await _compose_draft(
+        service,
+        people_service,
+        user_google_email,
+        draft_id,
+        subject=subject,
+        body=body,
+        body_format=body_format,
+        forward_message_id=forward_message_id,
+        include_forwarded_attachments=include_forwarded_attachments,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        from_name=from_name,
+        from_email=from_email,
+        thread_id=thread_id,
+        in_reply_to=in_reply_to,
+        references=references,
+        attachments=attachments,
+        include_signature=include_signature,
+        direction=direction,
+        quote_original=quote_original,
+        reply_all=reply_all,
+        priority=priority,
+    )
+    return result + kept_thread_note
+
+
+async def _existing_draft_reply_headers(
+    service, draft_id: str
+) -> Optional[Dict[str, str]]:
+    """Return a reply draft's thread ID, In-Reply-To and References, else None.
+
+    Every Gmail message has a thread ID, so only a draft with an In-Reply-To
+    header counts as a reply; a standalone draft returns None and stays
+    standalone when updated.
+    """
+    draft = await asyncio.to_thread(
+        service.users()
+        .drafts()
+        .get(userId="me", id=draft_id, format="metadata")
+        .execute
+    )
+    message = draft.get("message") or {}
+    headers = _extract_headers(
+        message.get("payload") or {}, ["In-Reply-To", "References"]
+    )
+    thread_id = message.get("threadId")
+    in_reply_to = headers.get("In-Reply-To", "").strip()
+    if not (thread_id and in_reply_to):
+        return None
+    return {
+        "thread_id": thread_id,
+        "in_reply_to": in_reply_to,
+        "references": headers.get("References", "").strip(),
+    }
+
+
+def _format_draft_list(
+    drafts: List[Dict[str, Any]],
+    query: Optional[str],
+    next_page_token: Optional[str],
+    headers_by_id: Dict[str, Optional[Dict[str, str]]],
+) -> str:
+    """Format a drafts.list page, enriched with each draft message's headers."""
+    scope = f" matching '{query}'" if query else ""
+    if not drafts:
+        return f"No drafts found{scope}."
+
+    lines = [f"Found {len(drafts)} drafts{scope}:", ""]
+    for index, draft in enumerate(drafts, 1):
+        message = draft.get("message") or {}
+        message_id = message.get("id")
+        lines.extend(
+            [
+                f"  {index}. Draft ID: {draft.get('id', 'unknown')}",
+                f"     Message ID: {message_id or 'unknown'}",
+                f"     Thread ID: {message.get('threadId') or 'unknown'}",
+            ]
+        )
+        headers = headers_by_id.get(message_id) if message_id else None
+        if headers is None:
+            lines.append("     Headers: unavailable (metadata fetch failed)")
+        else:
+            lines.append(f"     To: {headers.get('To') or '(no recipients)'}")
+            if headers.get("Cc"):
+                lines.append(f"     Cc: {headers['Cc']}")
+            lines.extend(
+                [
+                    f"     Subject: {headers.get('Subject') or '(no subject)'}",
+                    f"     Date: {headers.get('Date', '(unknown date)')}",
+                ]
+            )
+            if headers.get("Snippet"):
+                lines.append(f"     Snippet: {headers['Snippet']}")
+        lines.append("")
+
+    lines.append(
+        "Pass a Draft ID to get_gmail_draft, update_gmail_draft, send_gmail_draft "
+        "or delete_gmail_draft."
+    )
+    if next_page_token:
+        lines.append(
+            f"More drafts: call list_gmail_drafts again with page_token='{next_page_token}'."
+        )
+    return "\n".join(lines)
+
+
+@server.tool(
+    title="List Gmail Drafts",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("list_gmail_drafts", is_read_only=True, service_type="gmail")
+@require_google_service("gmail", "gmail_read")
+async def list_gmail_drafts(
+    service,
+    user_google_email: str,
+    query: Annotated[
+        Optional[str],
+        Field(
+            description="Optional Gmail search query to filter drafts, using the same operators as search_gmail_messages (e.g. 'to:alice@example.com', 'subject:invoice').",
+        ),
+    ] = None,
+    page_size: Annotated[
+        int,
+        Field(ge=1, le=500, description="Maximum number of drafts to return."),
+    ] = 10,
+    page_token: Annotated[
+        Optional[str],
+        Field(
+            description="Token for the next page, from a previous list_gmail_drafts result.",
+        ),
+    ] = None,
+) -> str:
+    """
+    Lists the drafts in the user's Gmail account, newest first, with each draft's
+    ID, message ID, thread ID, recipients, subject, date and snippet.
+
+    Use the Draft ID (not the Message ID) with get_gmail_draft, update_gmail_draft,
+    send_gmail_draft and delete_gmail_draft. Recipients and subject cost one
+    metadata fetch per draft, grouped into HTTP batches.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        query (Optional[str]): Gmail search query to filter drafts.
+        page_size (int): Maximum drafts per page, 1 to 500. Defaults to 10.
+        page_token (Optional[str]): Next-page token from a previous call.
+
+    Returns:
+        str: One entry per draft, plus a page token when more drafts exist.
+    """
+    logger.info(
+        f"[list_gmail_drafts] Email: '{user_google_email}', "
+        f"query_len={len(query) if query else 0}, page_size={page_size}"
+    )
+    request_params: Dict[str, Any] = {"userId": "me", "maxResults": page_size}
+    if query:
+        request_params["q"] = query
+    if page_token:
+        request_params["pageToken"] = page_token
+
+    response = (
+        await asyncio.to_thread(service.users().drafts().list(**request_params).execute)
+        or {}
+    )
+    drafts = response.get("drafts") or []
+    message_ids = [
+        message_id
+        for draft in drafts
+        if (message_id := (draft.get("message") or {}).get("id"))
+    ]
+    headers_by_id: Dict[str, Optional[Dict[str, str]]] = {}
+    if message_ids:
+        try:
+            headers_by_id = await _fetch_search_result_headers(service, message_ids)
+        except Exception as exc:
+            # Degrade to IDs only, as search_gmail_messages does, rather than
+            # failing the whole listing over the enrichment step.
+            logger.exception(
+                "[list_gmail_drafts] Header enrichment failed; "
+                "returning drafts without headers: %s",
+                exc,
+            )
+    return _format_draft_list(
+        drafts, query, response.get("nextPageToken"), headers_by_id
+    )
+
+
+@server.tool(
+    title="Get Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("get_gmail_draft", is_read_only=True, service_type="gmail")
+@require_google_service("gmail", "gmail_read")
+async def get_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(
+            description="ID of the draft to read, from draft_gmail_message or list_gmail_drafts.",
+        ),
+    ],
+    body_format: Annotated[
+        Literal["text", "html"],
+        Field(
+            description="'text' (default) returns plaintext, converting HTML when there is no text part; 'html' returns the HTML body as-is.",
+        ),
+    ] = "text",
+    include_links: Annotated[
+        bool, Field(description=INCLUDE_LINKS_DESCRIPTION)
+    ] = False,
+) -> str:
+    """
+    Reads one Gmail draft: its headers (including Bcc, which only drafts carry),
+    thread ID, body and attachment list.
+
+    Attachments are listed with the draft's current message ID, ready for
+    get_gmail_attachment_content. For the raw MIME source, pass that message ID
+    to get_gmail_message_content with body_format='raw'.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): The draft ID.
+        body_format (Literal["text", "html"]): Body output format. Defaults to "text".
+        include_links (bool): Append the HTML body's http(s) links missing from the text output.
+
+    Returns:
+        str: The draft's ID, headers, body and attachments.
+    """
+    draft_id = check_path_segment(draft_id, "draft_id")
+    logger.info(
+        f"[get_gmail_draft] Draft ID: '{draft_id}', Email: '{user_google_email}'"
+    )
+    draft = await asyncio.to_thread(
+        service.users().drafts().get(userId="me", id=draft_id, format="full").execute
+    )
+    message = draft.get("message") or {}
+    message_id = message.get("id", "")
+    headers = _extract_headers(
+        message.get("payload") or {}, [*GMAIL_METADATA_HEADERS, "Bcc"]
+    )
+
+    lines = [
+        f"Draft ID: {draft.get('id') or draft_id}",
+        *_format_message_header_lines(headers, message_id=message_id or None),
+    ]
+    if headers.get("Bcc"):
+        lines.append(f"Bcc: {headers['Bcc']}")
+    if message.get("threadId"):
+        lines.append(f"Thread ID: {message['threadId']}")
+    lines.extend(
+        await _render_body_and_attachment_lines(
+            service, message, message_id, body_format, True, include_links
+        )
+    )
+    return "\n".join(lines)
+
+
+@server.tool(
+    title="Send Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("send_gmail_draft", service_type="gmail")
+# drafts.send itself only needs gmail.compose. gmail.send is required too so the
+# tool, which delivers mail, stays off wherever sending is not granted: the
+# --permissions "drafts" level holds compose but deliberately not send.
+@require_google_service("gmail", [GMAIL_COMPOSE_SCOPE, GMAIL_SEND_SCOPE])
+async def send_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(
+            description="ID of the draft to send, from draft_gmail_message or list_gmail_drafts.",
+        ),
+    ],
+) -> str:
+    """
+    Sends an existing Gmail draft exactly as saved, SENDING IMMEDIATELY. Gmail
+    removes the draft once it is sent, so the draft ID stops working.
+
+    Use this after draft_gmail_message (and any update_gmail_draft) instead of
+    calling send_gmail_message with the same content, which would leave the
+    draft behind as a stale duplicate. The message keeps the draft's recipients,
+    attachments and thread. It always goes through the Gmail API, even when
+    GMAIL_SEND_TRANSPORT=smtp.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): The draft ID.
+
+    Returns:
+        str: Confirmation with the sent message's ID and thread ID.
+    """
+    draft_id = check_path_segment(draft_id, "draft_id")
+    logger.info(
+        f"[send_gmail_draft] Draft ID: '{draft_id}', Email: '{user_google_email}'"
+    )
+    # No retries: a send that reached Gmail before a transport error must not be
+    # attempted twice (mirrors send_message_once).
+    sent = await asyncio.to_thread(
+        service.users().drafts().send(userId="me", body={"id": draft_id}).execute,
+        num_retries=0,
+    )
+    return (
+        f"Draft sent! Message ID: {sent.get('id')}, Thread ID: {sent.get('threadId')}"
+    )
+
+
+@server.tool(
+    title="Delete Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("delete_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_COMPOSE_SCOPE)
+async def delete_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(
+            description="ID of the draft to delete, from draft_gmail_message or list_gmail_drafts.",
+        ),
+    ],
+) -> str:
+    """
+    Permanently deletes a Gmail draft. It does not go to Trash and cannot be
+    recovered.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): The draft ID.
+
+    Returns:
+        str: Confirmation naming the deleted draft.
+    """
+    draft_id = check_path_segment(draft_id, "draft_id")
+    logger.info(
+        f"[delete_gmail_draft] Draft ID: '{draft_id}', Email: '{user_google_email}'"
+    )
+    await asyncio.to_thread(
+        service.users().drafts().delete(userId="me", id=draft_id).execute
+    )
+    return f"Draft {draft_id} permanently deleted."
 
 
 def _format_thread_content(
