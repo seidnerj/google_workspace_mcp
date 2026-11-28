@@ -60,8 +60,9 @@ _warned_deprecated_gmail_timezone = False
 def get_gmail_timezone() -> str | None:
     """The account owner's IANA zone for Gmail times, if configured.
 
-    It sets the offset of an outgoing message's Date header and the time shown
-    for a quoted or forwarded message. Reads GMAIL_TIMEZONE (e.g.
+    It sets the time shown for a quoted or forwarded message and, on the SMTP
+    transport only, the offset of the outgoing Date header (the Gmail API
+    overwrites a client Date). Reads GMAIL_TIMEZONE (e.g.
     ``Asia/Jerusalem``), else the deprecated GMAIL_DISPLAY_TIMEZONE, its name
     from before it also set the Date header (one warning when it is used).
     Unset or blank returns None, and the account's Google Calendar time zone is

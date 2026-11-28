@@ -1329,15 +1329,15 @@ def _reauth_instruction() -> str:
 async def _resolve_display_timezone(
     calendar_service,
 ) -> Tuple[Optional[ZoneInfo], str]:
-    """Return the account owner's time zone for outgoing and quoted times.
+    """Return the account owner's time zone for quoted and SMTP Date times.
 
-    It sets the offset of an outgoing message's Date header (see
-    ``_outgoing_date``) and, as Gmail web does, shows a quoted or forwarded
-    message's time in the reader's own zone. Sources, in order:
+    As Gmail web does, a quoted or forwarded message's time is shown in the
+    reader's own zone; on the SMTP transport it also sets the outgoing Date
+    header's offset (see ``_outgoing_date``). Sources, in order:
     GMAIL_TIMEZONE (or its deprecated alias GMAIL_DISPLAY_TIMEZONE, see
     ``get_gmail_timezone``), then the account's Google Calendar time zone
-    setting. When neither is available the zone is None (no Date header is
-    written and a quoted Date keeps its own offset, the pre-feature behavior)
+    setting. When neither is available the zone is None (a quoted Date keeps
+    its own offset and no Date header is written, the pre-feature behavior)
     and the returned note says why and how to fix it.
     """
     configured = get_gmail_timezone()
@@ -1353,9 +1353,9 @@ async def _resolve_display_timezone(
             )
     if calendar_service is None:
         return None, (
-            "\n\n[Heads up] Your own time zone could not be read, so Gmail stamps "
-            "this message's Date header in an offset of its choosing and any quoted "
-            "or forwarded time is shown in its sender's time zone. "
+            "\n\n[Heads up] Your own time zone could not be read, so any quoted "
+            "or forwarded time is shown in its sender's time zone (and, on the SMTP "
+            "transport, Gmail stamps the Date header in an offset of its choosing). "
             f"Grant {CALENDAR_READONLY_SCOPE} (enable the 'calendar' tool and "
             f"{_reauth_instruction()}), or set GMAIL_TIMEZONE to an IANA "
             "zone such as 'Europe/London'."
@@ -1371,33 +1371,27 @@ async def _resolve_display_timezone(
         logger.warning("Could not read the Calendar time zone setting: %s", e)
         return None, (
             "\n\n[Heads up] Your Google Calendar time zone could not be read "
-            f"({e}), so Gmail stamps this message's Date header in an offset of its "
-            "choosing and any quoted or forwarded time is shown in its sender's "
-            "time zone. Set GMAIL_TIMEZONE to an IANA zone such as "
+            f"({e}), so any quoted or forwarded time is shown in its sender's time "
+            "zone (and, on the SMTP transport, Gmail stamps the Date header in an "
+            "offset of its choosing). Set GMAIL_TIMEZONE to an IANA zone such as "
             "'Europe/London' to avoid the lookup."
         )
 
 
-# Whether a draft carries a Date header; a sent message always does when the
-# zone is known. drafts.send may keep a draft's Date rather than restamp it at
-# send time, which would date the sent mail to its last edit. If a live test
-# shows that, set this to False: drafts then omit Date and Gmail stamps it at
-# send time (in its own offset), as before.
-DRAFTS_CARRY_DATE_HEADER = True
-
-
 def _outgoing_date(
-    display_tz: Optional[ZoneInfo], *, draft: bool
+    display_tz: Optional[ZoneInfo], *, transport: str
 ) -> Optional[datetime]:
-    """The instant for the Date header of a message built now, in the owner's zone.
+    """The instant for the Date header of a message sent now, in the owner's zone.
 
-    Gmail stamps a message that has no Date with an offset of its own choosing
-    (seen +0000, +0100 and -0800 for one account), so recipients would see
-    neither the sender's offset nor a stable one. None omits the header: when
-    the zone is unknown (the pre-feature behavior), or for a draft while
-    DRAFTS_CARRY_DATE_HEADER is off.
+    Only the SMTP transport keeps a client Date. The Gmail API (messages.send,
+    drafts.create/update, drafts.send) overwrites its value in place with the
+    submission instant in an offset Gmail chooses: for an Asia/Jerusalem
+    account on 28 Nov 2026 a +0200 header came back +0100 on a draft and -0800
+    on a send. So the API paths write none. SMTP keeps the owner's offset but
+    smtp.gmail.com stamps the client IP in a Received header. None omits the
+    header: on the API, or when the zone is unknown.
     """
-    if display_tz is None or (draft and not DRAFTS_CARRY_DATE_HEADER):
+    if display_tz is None or transport != "smtp":
         return None
     return datetime.now(display_tz)
 
@@ -3343,10 +3337,10 @@ async def get_gmail_attachment_content(
             "service_type": "calendar",
             "scopes": "calendar_read",
             "param_name": "calendar_service",
-            # Optional: only the account's time zone is read, for the outgoing
-            # Date header's offset and to show quoted and forwarded times as
-            # Gmail web does. Without it Gmail stamps the Date and a quoted Date
-            # keeps its offset (pre-feature behavior), with a note in the result.
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does (and for the Date header on the
+            # SMTP transport). Without it a quoted Date keeps its offset
+            # (pre-feature behavior), with a note in the result.
             "optional": True,
         },
     ]
@@ -3786,8 +3780,13 @@ async def send_gmail_message(
         if quote_original and not (target_reply or {}).get("body_error")
         else None
     )
-    # The zone sets the Date header's offset and any quoted time.
-    display_tz, tz_note = await _resolve_display_timezone(calendar_service)
+    # The zone sets any quoted time and, on SMTP, the Date header's offset.
+    display_tz, tz_note = (
+        await _resolve_display_timezone(calendar_service)
+        if effective == "smtp"
+        or (quote_target and _web_quote_attribution(quote_target))
+        else (None, "")
+    )
     inline_parts, attachment_parts, attached_count, attachment_errors = (
         _split_resolved_attachments(resolved_attachments or [])
     )
@@ -3817,7 +3816,7 @@ async def send_gmail_message(
         attachment_parts=attachment_parts,
         include_bcc_header=(effective == "api"),
         priority=priority,
-        sent_at=_outgoing_date(display_tz, draft=False),
+        sent_at=_outgoing_date(display_tz, transport=effective),
     )
     thread_id_final = thread_id
     # Note only when a recipient actually went unresolved AND more scope would
@@ -4003,14 +4002,26 @@ async def _forward_gmail_message_impl(
 
     attachments_to_send.extend(await _resolve_url_attachments(attachments) or [])
 
+    # Resolve send transport before building the raw message so we know whether
+    # to include the Bcc header (API keeps it; SMTP omits it - envelope-only)
+    # and a Date header (only SMTP keeps one).
+    # Off-thread: with the GCS credential-store backend this can do a blocking
+    # download, which must not stall the event loop.
+    # A draft is only ever created through the Gmail API, so it keeps the Bcc
+    # header regardless of the configured send transport.
+    if as_draft:
+        effective, transport_creds, fallback_note = "api", None, ""
+    else:
+        effective, transport_creds, fallback_note = await asyncio.to_thread(
+            resolve_effective_transport, user_google_email
+        )
+
     forward_headers = _extract_headers(payload, ["Subject", "From", "Date", "To"])
-    # The zone sets the Date header's offset and the forwarded Date line (an
-    # unparseable one is shown verbatim); without either, skip the lookup.
+    # The zone sets the forwarded Date line (an unparseable one is shown
+    # verbatim) and, on SMTP, the Date header; without either, skip the lookup.
     display_tz, tz_note = (
         await _resolve_display_timezone(calendar_service)
-        if not as_draft
-        or DRAFTS_CARRY_DATE_HEADER
-        or _parse_message_date(forward_headers.get("Date", ""))
+        if effective == "smtp" or _parse_message_date(forward_headers.get("Date", ""))
         else (None, "")
     )
     forward_subject, forward_plain, forward_html = _build_forward_content(
@@ -4025,19 +4036,6 @@ async def _forward_gmail_message_impl(
 
     # --- Prepare and send the message ---
     sender_email = from_email or user_google_email
-
-    # Resolve send transport before building the raw message so we know whether
-    # to include the Bcc header (API keeps it; SMTP omits it - envelope-only).
-    # Off-thread: with the GCS credential-store backend this can do a blocking
-    # download, which must not stall the event loop.
-    # A draft is only ever created through the Gmail API, so it keeps the Bcc
-    # header regardless of the configured send transport.
-    if as_draft:
-        effective, transport_creds, fallback_note = "api", None, ""
-    else:
-        effective, transport_creds, fallback_note = await asyncio.to_thread(
-            resolve_effective_transport, user_google_email
-        )
 
     inline_parts, attachment_parts, attached_count, attachment_errors = (
         _split_resolved_attachments(attachments_to_send)
@@ -4055,7 +4053,7 @@ async def _forward_gmail_message_impl(
         attachment_parts=attachment_parts,
         include_bcc_header=(effective == "api"),
         priority=priority,
-        sent_at=_outgoing_date(display_tz, draft=as_draft),
+        sent_at=_outgoing_date(display_tz, transport=effective),
     )
     if attachments_to_send and attached_count != len(attachments_to_send):
         details = (
@@ -4227,10 +4225,10 @@ _DraftPriority = Annotated[MessagePriority, Field(description=PRIORITY_DESCRIPTI
             "service_type": "calendar",
             "scopes": "calendar_read",
             "param_name": "calendar_service",
-            # Optional: only the account's time zone is read, for the outgoing
-            # Date header's offset and to show quoted and forwarded times as
-            # Gmail web does. Without it Gmail stamps the Date and a quoted Date
-            # keeps its offset (pre-feature behavior), with a note in the result.
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does (and for the Date header on the
+            # SMTP transport). Without it a quoted Date keeps its offset
+            # (pre-feature behavior), with a note in the result.
             "optional": True,
         },
     ]
@@ -4596,12 +4594,11 @@ async def _compose_draft(
         if quote_original and not (target_reply or {}).get("body_error")
         else None
     )
-    # The zone sets the Date header's offset and any quoted time; without
-    # either there is nothing to convert, so skip the lookup.
+    # Only a quote that is actually built shows a time worth converting; a
+    # draft is API-only, where Gmail overwrites any Date header.
     display_tz, tz_note = (
         await _resolve_display_timezone(calendar_service)
-        if DRAFTS_CARRY_DATE_HEADER
-        or (quote_target and _web_quote_attribution(quote_target))
+        if quote_target and _web_quote_attribution(quote_target)
         else (None, "")
     )
     inline_parts, attachment_parts, attached_count, attachment_errors = (
@@ -4633,7 +4630,7 @@ async def _compose_draft(
         attachment_parts=attachment_parts,
         include_bcc_header=True,
         priority=priority,
-        sent_at=_outgoing_date(display_tz, draft=True),
+        sent_at=None,
     )
     name_note = (
         _build_name_fallback_note(people_service is None, missing_scopes)
@@ -4699,10 +4696,10 @@ async def _compose_draft(
             "service_type": "calendar",
             "scopes": "calendar_read",
             "param_name": "calendar_service",
-            # Optional: only the account's time zone is read, for the outgoing
-            # Date header's offset and to show quoted and forwarded times as
-            # Gmail web does. Without it Gmail stamps the Date and a quoted Date
-            # keeps its offset (pre-feature behavior), with a note in the result.
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does (and for the Date header on the
+            # SMTP transport). Without it a quoted Date keeps its offset
+            # (pre-feature behavior), with a note in the result.
             "optional": True,
         },
     ]
