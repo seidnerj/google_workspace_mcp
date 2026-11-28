@@ -2913,3 +2913,35 @@ async def test_forward_date_uses_display_time_zone(monkeypatch):
     plain = _parse_raw_message(raw).get_body(preferencelist=("plain",)).get_content()
     assert "Date: Sat, 28 Nov 2026 at 17:36" in plain
     assert result == "Forward draft created! Draft ID: fwd1"
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_reports_newer_trashed_messages_it_skipped(tool):
+    visible = _thread_message("<visible@example.com>")
+    trashed = _thread_message(
+        "<trashed@example.com>", in_reply_to="<visible@example.com>"
+    )
+    trashed["labelIds"] = ["TRASH"]
+    service = _reply_quote_service({"messages": [visible, trashed]})
+
+    result = await _unwrap(tool)(
+        service=service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=False,
+    )
+
+    users = service.users.return_value
+    if tool is send_gmail_message:
+        raw = users.messages.return_value.send.call_args.kwargs["body"]["raw"]
+    else:
+        raw = users.drafts.return_value.create.call_args.kwargs["body"]["message"][
+            "raw"
+        ]
+    assert _parse_raw_message(raw)["In-Reply-To"] == "<visible@example.com>"
+    assert "1 newer message(s) in this thread are in Trash or Spam" in result

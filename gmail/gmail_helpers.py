@@ -732,7 +732,7 @@ def _derive_reply_headers(
 ) -> tuple[Optional[str], Optional[str]]:
     """Fill reply headers, defaulting to the latest automatically eligible message.
 
-    Automatic targets are non-draft, non-trash messages with an RFC Message-ID.
+    Automatic targets are non-draft message outside Trash and Spams with an RFC Message-ID.
     """
     derived_in_reply_to = in_reply_to
     derived_references = references
