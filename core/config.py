@@ -54,6 +54,15 @@ def get_send_transport() -> Literal["api", "smtp"]:
         return "api"
 
 
+def get_gmail_display_timezone() -> str | None:
+    """IANA zone for the times Gmail quotes and forwards show, if configured.
+
+    Reads GMAIL_DISPLAY_TIMEZONE (e.g. ``Asia/Jerusalem``). Unset or blank returns
+    None, and the account's Google Calendar time zone is used instead.
+    """
+    return os.getenv("GMAIL_DISPLAY_TIMEZONE", "").strip() or None
+
+
 def is_extended_name_lookup_enabled() -> bool:
     """Whether Gmail compose may resolve names from Other contacts and the directory.
 

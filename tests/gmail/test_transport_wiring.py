@@ -213,6 +213,7 @@ class TestForwardSmtpPath:
         svc = _forward_service()
         result = await _forward_gmail_message_impl(
             service=svc,
+            calendar_service=None,
             message_id="orig-001",
             to="carol@example.com",
             bcc="dave@example.com",
@@ -239,6 +240,7 @@ class TestForwardSmtpPath:
         svc = _forward_service()
         await _forward_gmail_message_impl(
             service=svc,
+            calendar_service=None,
             message_id="orig-002",
             to="carol@example.com",
             bcc="dave@example.com",
@@ -265,6 +267,7 @@ class TestForwardSmtpPath:
         svc = _forward_service()
         await _forward_gmail_message_impl(
             service=svc,
+            calendar_service=None,
             message_id="orig-003",
             to="carol@example.com",
             bcc="dave@example.com",
@@ -355,10 +358,13 @@ class TestApiPathByteIdentical:
     async def test_forward_result_byte_identical(self, monkeypatch):
         """env=api: forward result must be exactly 'Email forwarded! Message ID: <id>'."""
         _patch_transport(monkeypatch, "api", None, "")
+        # A configured zone keeps the result free of the time zone fallback note.
+        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
 
         svc = _forward_service(sent_id="fwd-exact-001")
         result = await _forward_gmail_message_impl(
             service=svc,
+            calendar_service=None,
             message_id="orig-exact",
             to="carol@example.com",
             user_google_email=_USER,
@@ -516,6 +522,7 @@ class TestForwardSmtpFallbackKeepsBcc:
         svc = _forward_service(sent_id="fwd-fallback-001")
         result = await _forward_gmail_message_impl(
             service=svc,
+            calendar_service=None,
             message_id="orig-fwd-fallback",
             to="carol@example.com",
             bcc="dave@example.com",

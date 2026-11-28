@@ -408,7 +408,9 @@ async def test_update_rejects_unsafe_draft_id_before_any_request(bad):
 
 
 @pytest.mark.asyncio
-async def test_forward_as_draft_with_draft_id_updates_that_draft():
+async def test_forward_as_draft_with_draft_id_updates_that_draft(monkeypatch):
+    # A configured zone keeps the result free of the time zone fallback note.
+    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
     message = create_mock_message(
         subject="Quarterly",
         from_addr="alice@example.com",
@@ -420,6 +422,7 @@ async def test_forward_as_draft_with_draft_id_updates_that_draft():
 
     result = await _forward_gmail_message_impl(
         service=service,
+        calendar_service=None,
         message_id="msg1",
         to="carol@example.com",
         user_google_email="me@example.com",

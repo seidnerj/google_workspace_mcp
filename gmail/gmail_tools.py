@@ -16,6 +16,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Optional, List, Dict, Literal, Any, Tuple, Union
 from urllib.parse import unquote, urlparse, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -49,7 +50,11 @@ from core.file_limits import (
     get_max_file_bytes,
 )
 from core.gcs_attachment_storage import gcs_files_enabled
-from core.config import get_transport_mode, is_extended_name_lookup_enabled
+from core.config import (
+    get_gmail_display_timezone,
+    get_transport_mode,
+    is_extended_name_lookup_enabled,
+)
 from gmail.gmail_send_transport import dispatch_transmit, resolve_effective_transport
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
@@ -65,6 +70,7 @@ from core.utils import (
 from core.server import server
 from core.telemetry import record_degraded_failure
 from auth.scopes import (
+    CALENDAR_READONLY_SCOPE,
     GMAIL_SEND_SCOPE,
     GMAIL_COMPOSE_SCOPE,
     GMAIL_MODIFY_SCOPE,
@@ -102,6 +108,7 @@ from gmail.gmail_helpers import (
     _is_quota_or_rate_limit_error,
     _retryable_result_ids,
     _signature_html_to_text,
+    _parse_message_date,
     _web_quote_attribution,
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
@@ -1297,21 +1304,67 @@ def _build_name_fallback_note(
     listed = "; ".join(
         label for scope, label in _NAME_SCOPE_LABELS.items() if scope in scopes
     )
-    if not is_oauth21_enabled():
-        reauth = "re-authenticate by running start_google_auth for this account"
-    elif is_external_oauth21_provider():
-        reauth = (
-            "provide an OAuth 2.1 bearer token in the Authorization header that "
-            "carries these scopes"
-        )
-    else:
-        reauth = "sign in again through your MCP client's OAuth 2.1 flow"
     return (
         "\n\n[Heads up] Some recipient display names could not be resolved, so "
         "those addresses were written as bare addresses. For Gmail-web-style "
         f"names, grant: {listed}. Enable the 'contacts' tool (it requests these "
-        f"scopes) and {reauth}."
+        f"scopes) and {_reauth_instruction()}."
     )
+
+
+def _reauth_instruction() -> str:
+    """How the user grants a missing scope under the active auth mode."""
+    if not is_oauth21_enabled():
+        return "re-authenticate by running start_google_auth for this account"
+    if is_external_oauth21_provider():
+        return (
+            "provide an OAuth 2.1 bearer token in the Authorization header that "
+            "carries these scopes"
+        )
+    return "sign in again through your MCP client's OAuth 2.1 flow"
+
+
+async def _resolve_display_timezone(
+    calendar_service,
+) -> Tuple[Optional[ZoneInfo], str]:
+    """Return the account owner's time zone for quoted and forwarded times.
+
+    Gmail web shows a quoted or forwarded message's time in the reader's own
+    zone. Sources, in order: GMAIL_DISPLAY_TIMEZONE, then the account's Google
+    Calendar time zone setting. When neither is available the zone is None
+    (the Date header's own offset is kept, the pre-feature behavior) and the
+    returned note says why and how to fix it.
+    """
+    configured = get_gmail_display_timezone()
+    if configured:
+        try:
+            return ZoneInfo(configured), ""
+        except (ZoneInfoNotFoundError, ValueError):
+            logger.warning(
+                "Ignoring GMAIL_DISPLAY_TIMEZONE=%r: not an IANA time zone",
+                configured,
+            )
+    if calendar_service is None:
+        return None, (
+            "\n\n[Heads up] The quoted or forwarded message's time is shown in its "
+            "sender's time zone, because your own time zone could not be read. "
+            f"Grant {CALENDAR_READONLY_SCOPE} (enable the 'calendar' tool and "
+            f"{_reauth_instruction()}), or set GMAIL_DISPLAY_TIMEZONE to an IANA "
+            "zone such as 'Europe/London'."
+        )
+    try:
+        setting = await asyncio.to_thread(
+            calendar_service.settings().get(setting="timezone").execute
+        )
+        return ZoneInfo(setting["value"]), ""
+    except Exception as e:
+        logger.warning("Could not read the Calendar time zone setting: %s", e)
+        return None, (
+            "\n\n[Heads up] The quoted or forwarded message's time is shown in its "
+            "sender's time zone, because your Google Calendar time zone could not "
+            f"be read ({e}). Set GMAIL_DISPLAY_TIMEZONE to an IANA zone such as "
+            "'Europe/London' to avoid the lookup."
+        )
 
 
 async def _fetch_thread_reply_context(
@@ -3210,6 +3263,15 @@ async def get_gmail_attachment_content(
             # (pre-feature behavior) with a note in the result, never a hard failure.
             "optional": True,
         },
+        {
+            "service_type": "calendar",
+            "scopes": "calendar_read",
+            "param_name": "calendar_service",
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does. Without it the sender's Date
+            # offset is kept (pre-feature behavior) with a note in the result.
+            "optional": True,
+        },
     ]
 )
 async def send_gmail_message(
@@ -3217,6 +3279,7 @@ async def send_gmail_message(
     user_google_email: str,
     *,
     people_service=None,
+    calendar_service=None,
     to: Annotated[
         Optional[str],
         Field(
@@ -3506,6 +3569,7 @@ async def send_gmail_message(
             from_name = from_name or sender_display_name or None
         return await _forward_gmail_message_impl(
             service=service,
+            calendar_service=calendar_service,
             message_id=forward_message_id,
             to=to,
             subject=subject,
@@ -3632,6 +3696,17 @@ async def send_gmail_message(
     # Every send (with or without attachments) takes the Gmail-web faithful path.
     resolved_attachments = await _resolve_url_attachments(attachments)
     quote_note = _quote_dropped_note(target_reply) if quote_original else ""
+    quote_target = (
+        target_reply
+        if quote_original and not (target_reply or {}).get("body_error")
+        else None
+    )
+    # Only a quote that is actually built shows a time worth converting.
+    display_tz, tz_note = (
+        await _resolve_display_timezone(calendar_service)
+        if quote_target and _web_quote_attribution(quote_target)
+        else (None, "")
+    )
     inline_parts, attachment_parts, attached_count, attachment_errors = (
         _split_resolved_attachments(resolved_attachments or [])
     )
@@ -3655,11 +3730,8 @@ async def send_gmail_message(
         in_reply_to=in_reply_to,
         references=references,
         direction=direction,
-        reply_target=(
-            target_reply
-            if quote_original and not (target_reply or {}).get("body_error")
-            else None
-        ),
+        reply_target=quote_target,
+        display_tz=display_tz,
         inline_parts=inline_parts,
         attachment_parts=attachment_parts,
         include_bcc_header=(effective == "api"),
@@ -3707,7 +3779,7 @@ async def send_gmail_message(
         user_google_email=user_google_email,
         action_label="Email sent",
         attachment_info=attachment_info,
-        trailing_note=name_note + quote_note,
+        trailing_note=name_note + quote_note + tz_note,
     )
 
 
@@ -3734,6 +3806,7 @@ async def _save_draft(
 # Internal implementation function for testing
 async def _forward_gmail_message_impl(
     service,
+    calendar_service,
     message_id: str,
     to: Optional[str],
     subject: Optional[str] = None,
@@ -3848,13 +3921,21 @@ async def _forward_gmail_message_impl(
 
     attachments_to_send.extend(await _resolve_url_attachments(attachments) or [])
 
+    forward_headers = _extract_headers(payload, ["Subject", "From", "Date", "To"])
+    # An unparseable Date is shown verbatim, so there is no time to convert.
+    display_tz, tz_note = (
+        await _resolve_display_timezone(calendar_service)
+        if _parse_message_date(forward_headers.get("Date", ""))
+        else (None, "")
+    )
     forward_subject, forward_plain, forward_html = _build_forward_content(
-        _extract_headers(payload, ["Subject", "From", "Date", "To"]),
+        forward_headers,
         original_bodies,
         forward_message,
         forward_message_format,
         subject,
         direction,
+        display_tz,
     )
 
     # --- Prepare and send the message ---
@@ -3910,6 +3991,7 @@ async def _forward_gmail_message_impl(
         verb = "created" if draft_id is None else "updated"
         return (
             f"Forward draft {verb}{attachment_info}! Draft ID: {saved_draft.get('id')}"
+            f"{tz_note}"
         )
 
     return await dispatch_transmit(
@@ -3927,7 +4009,7 @@ async def _forward_gmail_message_impl(
         user_google_email=user_google_email,
         action_label="Email forwarded",
         attachment_info=attachment_info,
-        trailing_note="",
+        trailing_note=tz_note,
     )
 
 
@@ -4055,6 +4137,15 @@ _DraftPriority = Annotated[MessagePriority, Field(description=PRIORITY_DESCRIPTI
             # (pre-feature behavior) with a note in the result, never a hard failure.
             "optional": True,
         },
+        {
+            "service_type": "calendar",
+            "scopes": "calendar_read",
+            "param_name": "calendar_service",
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does. Without it the sender's Date
+            # offset is kept (pre-feature behavior) with a note in the result.
+            "optional": True,
+        },
     ]
 )
 async def draft_gmail_message(
@@ -4062,6 +4153,7 @@ async def draft_gmail_message(
     user_google_email: str,
     *,
     people_service=None,
+    calendar_service=None,
     subject: _DraftSubject = None,
     body: _DraftBody = None,
     body_format: _DraftBodyFormat = "plain",
@@ -4219,6 +4311,7 @@ async def draft_gmail_message(
     return await _compose_draft(
         service,
         people_service,
+        calendar_service,
         user_google_email,
         None,
         subject=subject,
@@ -4246,6 +4339,7 @@ async def draft_gmail_message(
 async def _compose_draft(
     service,
     people_service,
+    calendar_service,
     user_google_email: str,
     draft_id: Optional[str],
     *,
@@ -4294,6 +4388,7 @@ async def _compose_draft(
         )
         return await _forward_gmail_message_impl(
             service=service,
+            calendar_service=calendar_service,
             message_id=forward_message_id,
             to=to,
             subject=subject,
@@ -4403,6 +4498,17 @@ async def _compose_draft(
     # Every draft (with or without attachments) takes the Gmail-web faithful path.
     resolved_attachments = await _resolve_url_attachments(attachments)
     quote_note = _quote_dropped_note(target_reply) if quote_original else ""
+    quote_target = (
+        target_reply
+        if quote_original and not (target_reply or {}).get("body_error")
+        else None
+    )
+    # Only a quote that is actually built shows a time worth converting.
+    display_tz, tz_note = (
+        await _resolve_display_timezone(calendar_service)
+        if quote_target and _web_quote_attribution(quote_target)
+        else (None, "")
+    )
     inline_parts, attachment_parts, attached_count, attachment_errors = (
         _split_resolved_attachments(resolved_attachments or [])
     )
@@ -4426,11 +4532,8 @@ async def _compose_draft(
         in_reply_to=in_reply_to,
         references=references,
         direction=direction,
-        reply_target=(
-            target_reply
-            if quote_original and not (target_reply or {}).get("body_error")
-            else None
-        ),
+        reply_target=quote_target,
+        display_tz=display_tz,
         inline_parts=inline_parts,
         attachment_parts=attachment_parts,
         include_bcc_header=True,
@@ -4467,7 +4570,7 @@ async def _compose_draft(
     verb = "created" if draft_id is None else "updated"
     return (
         f"Draft {verb}{attachment_info}! Draft ID: {saved_draft.get('id')}"
-        f"{name_note}{quote_note}"
+        f"{name_note}{quote_note}{tz_note}"
     )
 
 
@@ -4496,6 +4599,15 @@ async def _compose_draft(
             # (pre-feature behavior) with a note in the result, never a hard failure.
             "optional": True,
         },
+        {
+            "service_type": "calendar",
+            "scopes": "calendar_read",
+            "param_name": "calendar_service",
+            # Optional: only the account's time zone is read, to show quoted and
+            # forwarded times as Gmail web does. Without it the sender's Date
+            # offset is kept (pre-feature behavior) with a note in the result.
+            "optional": True,
+        },
     ]
 )
 async def update_gmail_draft(
@@ -4509,6 +4621,7 @@ async def update_gmail_draft(
     ],
     *,
     people_service=None,
+    calendar_service=None,
     subject: _DraftSubject = None,
     body: _DraftBody = None,
     body_format: _DraftBodyFormat = "plain",
@@ -4571,6 +4684,7 @@ async def update_gmail_draft(
     result = await _compose_draft(
         service,
         people_service,
+        calendar_service,
         user_google_email,
         draft_id,
         subject=subject,

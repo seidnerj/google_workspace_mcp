@@ -14,7 +14,7 @@ import re
 import ssl
 import sys
 from collections import Counter, OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from email.header import Header
 from email.message import Message
 from email.parser import BytesParser
@@ -1416,12 +1416,26 @@ def _derive_web_bodies(
 def _parse_message_date(value: str) -> Optional[datetime]:
     """Parse a Date header in the sender's own offset, or return None.
 
-    Gmail shows the sender's wall-clock time, not UTC.
+    The result pins the instant; callers render it with ``_in_display_timezone``.
     """
     try:
         return parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
+
+
+def _in_display_timezone(dt: datetime, display_tz: Optional[tzinfo]) -> datetime:
+    """Convert ``dt`` to the zone the account owner reads mail in.
+
+    Gmail web renders a quoted or forwarded message's time in the viewer's own
+    time zone, not the sender's Date offset. With no ``display_tz`` known, the
+    Date header's own offset is kept. A naive value (RFC 5322 ``-0000``) is UTC.
+    """
+    if display_tz is None:
+        return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(display_tz)
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
@@ -1449,18 +1463,23 @@ def _web_quote_attribution(
 
 
 def _build_web_reply_bodies(
-    new_plain: str, new_html: str, target: Mapping[str, Any]
+    new_plain: str,
+    new_html: str,
+    target: Mapping[str, Any],
+    display_tz: Optional[tzinfo],
 ) -> tuple[str, str]:
     """Append a Gmail-web ``gmail_quote`` reply trail to both body parts.
 
     ``target`` is the parent message from the thread reply context. When it
     lacks a usable sender address or date (see ``_web_quote_attribution``), the
     bodies are returned unchanged so the reply still sends, just without a quote.
+    The attribution time is shown in ``display_tz`` (see ``_in_display_timezone``).
     """
     attribution = _web_quote_attribution(target)
     if attribution is None:
         return new_plain, new_html
     parent_name, parent_email, parent_dt = attribution
+    parent_dt = _in_display_timezone(parent_dt, display_tz)
     parent_text, parent_html = _fill_missing_body(
         target.get("text_body") or "", target.get("html_body") or ""
     )
@@ -1478,12 +1497,14 @@ def _build_forward_content(
     forward_message: Optional[str],
     forward_message_format: Literal["plain", "html"],
     subject_override: Optional[str],
-    direction: TextDirection = "auto",
+    direction: TextDirection,
+    display_tz: Optional[tzinfo],
 ) -> tuple[str, str, str]:
     """Build the (subject, text/plain, text/html) of a Gmail-web forward.
 
     An explicit ``subject_override`` wins over the derived 'Fwd: <subject>'.
-    The optional note leads the body and sets its base direction.
+    The optional note leads the body and sets its base direction. The original's
+    date is shown in ``display_tz`` (see ``_in_display_timezone``).
     """
     orig_subject = headers.get("Subject", "(no subject)")
     orig_from = headers.get("From", "(unknown sender)")
@@ -1504,7 +1525,11 @@ def _build_forward_content(
     header = {
         "from_name": from_name.strip(),
         "from_email": from_email,
-        "date": format_gmail_date(orig_dt) if orig_dt else orig_date,
+        "date": (
+            format_gmail_date(_in_display_timezone(orig_dt, display_tz))
+            if orig_dt
+            else orig_date
+        ),
         "subject": orig_subject,
         "to": headers.get("To", ""),
     }
@@ -1687,6 +1712,7 @@ def _build_web_compose_raw(
     references: Optional[str],
     direction: TextDirection,
     reply_target: Optional[Mapping[str, Any]],
+    display_tz: Optional[tzinfo],
     inline_parts: List[Dict[str, Any]],
     attachment_parts: List[Dict[str, Any]],
     include_bcc_header: bool,
@@ -1696,13 +1722,14 @@ def _build_web_compose_raw(
 
     Both body parts are derived from ``body``; when ``reply_target`` (the
     parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them. The classified attachment parts are carried as Gmail
-    web nests them (see ``_prepare_gmail_message_web``).
+    appended to them, its time shown in ``display_tz``. The classified
+    attachment parts are carried as Gmail web nests them (see
+    ``_prepare_gmail_message_web``).
     """
     plain_part, html_part = _derive_web_bodies(body, body_format, direction)
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
-            plain_part, html_part, reply_target
+            plain_part, html_part, reply_target, display_tz
         )
     return _prepare_gmail_message_web(
         subject=subject,

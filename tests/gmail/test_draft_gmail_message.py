@@ -2105,7 +2105,11 @@ async def test_draft_gmail_message_reply_all_requires_a_thread_id():
 
 
 @pytest.mark.asyncio
-async def test_draft_gmail_message_forward_creates_draft_instead_of_sending():
+async def test_draft_gmail_message_forward_creates_draft_instead_of_sending(
+    monkeypatch,
+):
+    # A configured zone keeps the result free of the time zone fallback note.
+    monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", "UTC")
     mock_service = _mock_gmail_service()
     mock_service.users().messages().get().execute.return_value = {
         "payload": {
@@ -2735,3 +2739,177 @@ async def test_reply_quotes_attachment_backed_parent_body(tool):
     assert "gmail_quote" in html_body
     assert "<div>Original line</div>" in html_body
     assert "not quoted" not in result
+
+
+def _calendar_service(timezone_value=None, error=None):
+    """Calendar double whose settings.get('timezone') returns ``timezone_value``."""
+    calendar = Mock()
+    get = calendar.settings.return_value.get
+    if error is not None:
+        get.return_value.execute.side_effect = error
+    else:
+        get.return_value.execute.return_value = {"value": timezone_value}
+    return calendar
+
+
+# API-sent mail carries Gmail's own Date offset: 07:36 -0800 is 17:36 in Israel.
+_API_STAMPED_THREAD = {
+    "messages": [
+        _thread_message(
+            "<parent@example.com>",
+            from_value="Ada Lovelace <ada@example.com>",
+            date="Sat, 28 Nov 2026 07:36:00 -0800",
+            text="Original line",
+            html="<div>Original line</div>",
+        )
+    ]
+}
+
+
+async def _quoted_reply(tool, monkeypatch, *, calendar_service, env=None):
+    if env is None:
+        monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+    else:
+        monkeypatch.setenv("GMAIL_DISPLAY_TIMEZONE", env)
+    service = _reply_quote_service(_API_STAMPED_THREAD)
+    result = await _unwrap(tool)(
+        service=service,
+        calendar_service=calendar_service,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+    )
+    return result, _reply_quote_html(service, tool)
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_attribution_uses_calendar_time_zone(tool, monkeypatch):
+    calendar = _calendar_service("Asia/Jerusalem")
+
+    result, html_body = await _quoted_reply(
+        tool, monkeypatch, calendar_service=calendar
+    )
+
+    assert "On Sat, 28 Nov 2026 at 17:36, Ada Lovelace" in html_body
+    calendar.settings.return_value.get.assert_called_once_with(setting="timezone")
+    assert "time zone" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_attribution_env_zone_wins_without_calendar_lookup(
+    tool, monkeypatch
+):
+    calendar = _calendar_service("America/New_York")
+
+    result, html_body = await _quoted_reply(
+        tool, monkeypatch, calendar_service=calendar, env="Asia/Jerusalem"
+    )
+
+    assert "On Sat, 28 Nov 2026 at 17:36, Ada Lovelace" in html_body
+    calendar.settings.assert_not_called()
+    assert "time zone" not in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_attribution_invalid_env_zone_falls_back_to_calendar(
+    tool, monkeypatch
+):
+    calendar = _calendar_service("Asia/Jerusalem")
+
+    _, html_body = await _quoted_reply(
+        tool, monkeypatch, calendar_service=calendar, env="Not/AZone"
+    )
+
+    assert "On Sat, 28 Nov 2026 at 17:36, Ada Lovelace" in html_body
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_attribution_without_calendar_scope_keeps_offset_and_notes(
+    tool, monkeypatch
+):
+    result, html_body = await _quoted_reply(tool, monkeypatch, calendar_service=None)
+
+    assert "On Sat, 28 Nov 2026 at 7:36, Ada Lovelace" in html_body
+    assert "sender's time zone" in result
+    assert "https://www.googleapis.com/auth/calendar.readonly" in result
+    assert "GMAIL_DISPLAY_TIMEZONE" in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_reply_attribution_calendar_error_keeps_offset_and_notes(
+    tool, monkeypatch
+):
+    calendar = _calendar_service(error=RuntimeError("calendar down"))
+
+    result, html_body = await _quoted_reply(
+        tool, monkeypatch, calendar_service=calendar
+    )
+
+    assert "On Sat, 28 Nov 2026 at 7:36, Ada Lovelace" in html_body
+    assert "calendar down" in result
+    assert "GMAIL_DISPLAY_TIMEZONE" in result
+
+
+@pytest.mark.asyncio
+@_REPLY_TOOLS
+async def test_no_time_zone_lookup_when_nothing_is_quoted(tool, monkeypatch):
+    monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+    calendar = _calendar_service("Asia/Jerusalem")
+    service = _reply_quote_service(_API_STAMPED_THREAD)
+
+    result = await _unwrap(tool)(
+        service=service,
+        calendar_service=calendar,
+        user_google_email="user@example.com",
+        to="ada@example.com",
+        subject="Meeting tomorrow",
+        body="Thanks!",
+        thread_id="thread123",
+        include_signature=False,
+        quote_original=False,
+    )
+
+    calendar.settings.assert_not_called()
+    assert "time zone" not in result
+
+
+@pytest.mark.asyncio
+async def test_forward_date_uses_display_time_zone(monkeypatch):
+    monkeypatch.delenv("GMAIL_DISPLAY_TIMEZONE", raising=False)
+    mock_service = _mock_gmail_service()
+    mock_service.users().messages().get().execute.return_value = {
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "Subject", "value": "Original"},
+                {"name": "From", "value": "Ada Lovelace <ada@example.com>"},
+                {"name": "Date", "value": "Sat, 28 Nov 2026 07:36:00 -0800"},
+                {"name": "To", "value": "user@example.com"},
+            ],
+            "body": {"data": base64.urlsafe_b64encode(b"Original body").decode()},
+        }
+    }
+    mock_service.users().drafts().create().execute.return_value = {"id": "fwd1"}
+
+    result = await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        calendar_service=_calendar_service("Asia/Jerusalem"),
+        user_google_email="user@example.com",
+        to="bob@example.com",
+        forward_message_id="abc123",
+    )
+
+    raw = (
+        mock_service.users().drafts().create.call_args.kwargs["body"]["message"]["raw"]
+    )
+    plain = _parse_raw_message(raw).get_body(preferencelist=("plain",)).get_content()
+    assert "Date: Sat, 28 Nov 2026 at 17:36" in plain
+    assert result == "Forward draft created! Draft ID: fwd1"
