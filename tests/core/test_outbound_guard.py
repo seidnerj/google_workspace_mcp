@@ -273,8 +273,10 @@ async def test_reply_all_recipients_are_checked_after_they_are_derived() -> None
 # --- events -----------------------------------------------------------------
 
 
-def _calendar(event: dict[str, Any], pages: Any = ()) -> MagicMock:
+def _calendar(event: dict[str, Any], pages: Any = (), account: str = ME) -> MagicMock:
     service = MagicMock()
+    primary = service.calendars.return_value.get.return_value
+    primary.execute.return_value = {"id": account}
     events = service.events.return_value
     events.get.return_value.execute.return_value = event
     requests = []
@@ -298,8 +300,12 @@ def _changed(service: MagicMock) -> bool:
     )
 
 
-async def _manage(service: MagicMock, action: str, **kwargs: Any) -> str:
-    return await _unwrap(manage_event)(service, ME, action=action, **kwargs)
+async def _manage(
+    service: MagicMock, action: str, user_google_email: str = ME, **kwargs: Any
+) -> str:
+    return await _unwrap(manage_event)(
+        service, user_google_email, action=action, **kwargs
+    )
 
 
 NEW = {
@@ -330,6 +336,45 @@ async def test_create_refuses_other_calendars_and_guests(kwargs, refused) -> Non
     service = _calendar({})
     with pytest.raises(UserInputError, match=f"Not done: {refused} not on"):
         await _manage(service, "create", **NEW, **kwargs)
+    assert not _changed(service)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,event,kwargs",
+    [
+        ("create", {}, {**NEW, "attendees": [STRANGER]}),
+        ("delete", {"attendees": [{"email": STRANGER}]}, {"event_id": "e1"}),
+        ("delete", {"organizer": {"email": STRANGER}}, {"event_id": "e1"}),
+    ],
+)
+async def test_naming_a_guest_as_the_user_does_not_exempt_them(
+    action, event, kwargs
+) -> None:
+    service = _calendar(event)
+    with pytest.raises(UserInputError, match=f"Not done: {STRANGER} not on"):
+        await _manage(service, action, STRANGER, calendar_id=SHARED, **kwargs)
+    assert not _changed(service)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_google_email", [ME, SHARED])
+async def test_primary_is_the_calendar_of_the_login_in_use(user_google_email) -> None:
+    """Naming an allowed address must not make another login's calendar look allowed."""
+    service = _calendar({}, account=STRANGER)
+    with pytest.raises(UserInputError, match="does not belong to user_google_email"):
+        await _manage(service, "create", user_google_email, **NEW)
+    with pytest.raises(UserInputError, match="does not belong to user_google_email"):
+        await _manage(
+            service,
+            "move",
+            user_google_email,
+            calendar_id=SHARED,
+            event_id="e1",
+            destination_calendar_id="primary",
+        )
+    with pytest.raises(UserInputError, match=f"Not done: {STRANGER} not on"):
+        await _manage(service, "create", STRANGER, **NEW)
     assert not _changed(service)
 
 

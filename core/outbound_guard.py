@@ -177,10 +177,14 @@ def check_calendars(calendar_ids: Iterable[str]) -> None:
 
 
 def check_event(people: Iterable[str], preview: Mapping[str, Any]) -> None:
-    """Raise unless an event change may reach everyone on the event."""
+    """Raise unless an event change may reach everyone on the event.
+
+    The allowed calendars are on the list too: their addresses are organizers and
+    guests of their own events. No address the caller supplies is exempt.
+    """
     if _guard is None:
         return
-    _check_allowed(people, _guard.recipients, RECIPIENTS_ENV)
+    _check_allowed(people, _guard.recipients | _guard.calendars, RECIPIENTS_ENV)
     if _guard.calendar_dry_run:
         _stop_dry_run(
             CALENDAR_DRY_RUN_ENV,

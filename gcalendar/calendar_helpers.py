@@ -1207,6 +1207,19 @@ def _event_people(event: Dict[str, Any]) -> set[str]:
     return {e["email"].strip().lower() for e in entries if e.get("email")}
 
 
+async def _primary_calendar_id(service: Resource, user_google_email: str) -> str:
+    """Return the address behind "primary", as Google reports it for the login in use."""
+    calendar = await asyncio.to_thread(
+        service.calendars().get(calendarId="primary").execute
+    )
+    address = str(calendar.get("id", "")).strip().lower()
+    if address != user_google_email.strip().lower():
+        raise UserInputError(
+            "Not done: the login in use does not belong to user_google_email."
+        )
+    return address
+
+
 async def _guard_event_change(
     service: Resource,
     action: str,
@@ -1225,12 +1238,10 @@ async def _guard_event_change(
     if get_outbound_guard() is None:
         return
 
-    own = user_google_email.lower()
-    calendars = {
-        own if c == "primary" else c.strip().lower()
-        for c in (calendar_id, destination_calendar_id)
-        if c
-    }
+    calendars = [c for c in (calendar_id, destination_calendar_id) if c]
+    if "primary" in calendars:
+        primary = await _primary_calendar_id(service, user_google_email)
+        calendars = [primary if c == "primary" else c for c in calendars]
     check_calendars(calendars)
 
     people = {
@@ -1261,7 +1272,7 @@ async def _guard_event_change(
                 people |= _event_people(instance)
             request = events.instances_next(request, page)
 
-    check_event(people - calendars - {own}, preview)
+    check_event(people, preview)
 
 
 async def _move_event(

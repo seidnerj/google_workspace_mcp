@@ -47,7 +47,7 @@ change anything; every other tool that is not read-only is removed (except `star
 | Setting | Effect |
 |---------|--------|
 | `WORKSPACE_MCP_ALLOWED_RECIPIENTS` | Comma-separated addresses that may get mail or be on an event. Unset: nobody |
-| `WORKSPACE_MCP_ALLOWED_CALENDARS` | Comma-separated calendar IDs whose events may change. Unset: none |
+| `WORKSPACE_MCP_ALLOWED_CALENDARS` | Comma-separated calendar IDs whose events may change; their addresses may also be on an event. Unset: none |
 | `WORKSPACE_MCP_GMAIL_DRY_RUN` | Mail is only shown, not sent, unless this is `off` |
 | `WORKSPACE_MCP_CALENDAR_DRY_RUN` | Event changes are only shown, not made, unless this is `off` |
 
