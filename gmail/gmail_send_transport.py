@@ -14,6 +14,7 @@ from auth.scopes import (
     has_required_scopes,
 )
 from core.config import get_send_transport
+from core.outbound_guard import check_message
 from gmail.gmail_helpers import send_message_once
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,8 @@ async def dispatch_transmit(
     *raw_message_b64* is a URL-safe base64-encoded byte string of the full
     MIME message.  Returns a human-readable result string.
     """
+    check_message(raw_message_b64, bcc)
+
     if effective == "smtp":
         result = await _dispatch_smtp(
             service=service,

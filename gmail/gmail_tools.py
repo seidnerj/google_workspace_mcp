@@ -56,6 +56,7 @@ from core.config import (
     get_transport_mode,
     is_extended_name_lookup_enabled,
 )
+from core.outbound_guard import refuse_attachments
 from gmail.gmail_send_transport import dispatch_transmit, resolve_effective_transport
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
@@ -1845,6 +1846,7 @@ async def _resolve_url_attachments(
     """
     if not attachments:
         return attachments
+    refuse_attachments()
 
     resolved: List[Dict[str, Any]] = []
     for att in attachments:

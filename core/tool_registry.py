@@ -15,6 +15,7 @@ from fastmcp import FastMCP
 from auth.oauth_config import is_oauth21_enabled
 from auth.permissions import is_permissions_mode, get_allowed_scopes_set
 from auth.scopes import is_read_only_mode, get_all_read_only_scopes
+from core.outbound_guard import get_outbound_guard, is_tool_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +176,7 @@ def filter_server_tools(server) -> int:
         and not is_read_only_mode()
         and not permissions_mode
         and not disabled_tools
+        and get_outbound_guard() is None
     ):
         return 0
 
@@ -257,6 +259,11 @@ def filter_server_tools(server) -> int:
                 "or its service may not be loaded by the current tool selection",
                 tool_name,
             )
+
+    # 6. Outbound guard: no tool that changes something may go around it.
+    tools_to_remove.update(
+        name for name, tool in tool_components.items() if is_tool_blocked(name, tool)
+    )
 
     for tool_name in tools_to_remove:
         try:

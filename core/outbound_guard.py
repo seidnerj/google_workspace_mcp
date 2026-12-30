@@ -1,0 +1,192 @@
+"""
+Outbound guard: limits whom the server may reach, for servers driven by an agent.
+
+With ``--guard-outbound``, the only tools that change anything are the guarded ones.
+They act only on allowed addresses and calendars, and only show what they would do
+until the operator turns their dry run off. No tool argument changes these settings.
+Anything missing or unclear keeps the guard closed.
+"""
+
+import base64
+import logging
+import os
+import re
+from dataclasses import dataclass
+from email import message_from_bytes
+from email.header import decode_header, make_header
+from email.message import Message
+from email.utils import getaddresses
+from typing import Any, FrozenSet, Iterable, Mapping, Optional
+
+from core.utils import UserInputError
+
+logger = logging.getLogger(__name__)
+
+RECIPIENTS_ENV = "WORKSPACE_MCP_ALLOWED_RECIPIENTS"
+CALENDARS_ENV = "WORKSPACE_MCP_ALLOWED_CALENDARS"
+GMAIL_DRY_RUN_ENV = "WORKSPACE_MCP_GMAIL_DRY_RUN"
+CALENDAR_DRY_RUN_ENV = "WORKSPACE_MCP_CALENDAR_DRY_RUN"
+
+GUARDED_TOOLS = frozenset({"send_gmail_message", "manage_event"})
+# Signs in the server's own account; it reaches nobody else.
+UNGUARDED_TOOLS = frozenset({"start_google_auth"})
+
+_ADDRESS = re.compile(r'[^\s<>",;:()\[\]\\@]+@[^\s<>",;:()\[\]\\@]+')
+_RECIPIENT_HEADERS = ("To", "Cc", "Bcc")
+
+
+@dataclass(frozen=True)
+class OutboundGuard:
+    recipients: FrozenSet[str]
+    calendars: FrozenSet[str]
+    gmail_dry_run: bool
+    calendar_dry_run: bool
+
+
+_guard: Optional[OutboundGuard] = None
+
+
+def set_outbound_guard(guard: Optional[OutboundGuard]) -> None:
+    """Set the guard for this process; None turns it off."""
+    global _guard
+    _guard = guard
+
+
+def get_outbound_guard() -> Optional[OutboundGuard]:
+    """Return the guard, or None when the server runs without one."""
+    return _guard
+
+
+def _read_addresses(name: str) -> FrozenSet[str]:
+    entries = [e.strip().lower() for e in os.getenv(name, "").split(",") if e.strip()]
+    for index, entry in enumerate(entries, start=1):
+        if not _ADDRESS.fullmatch(entry):
+            raise ValueError(f"{name}: entry {index} is not an email address")
+    return frozenset(entries)
+
+
+def _read_dry_run(name: str) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if value not in {"", "on", "off"}:
+        logger.warning("%s is neither on nor off, so dry run stays on", name)
+    return value != "off"
+
+
+def load_outbound_guard() -> OutboundGuard:
+    """Read the guard's settings; ValueError on an entry that is not an address."""
+    return OutboundGuard(
+        recipients=_read_addresses(RECIPIENTS_ENV),
+        calendars=_read_addresses(CALENDARS_ENV),
+        gmail_dry_run=_read_dry_run(GMAIL_DRY_RUN_ENV),
+        calendar_dry_run=_read_dry_run(CALENDAR_DRY_RUN_ENV),
+    )
+
+
+def is_tool_blocked(tool_name: str, tool: Any) -> bool:
+    """Return True for a tool that changes something and does not pass the guard."""
+    if _guard is None or tool_name in GUARDED_TOOLS | UNGUARDED_TOOLS:
+        return False
+    annotations = getattr(tool, "annotations", None)
+    return getattr(annotations, "readOnlyHint", None) is not True
+
+
+def _check_allowed(
+    addresses: Iterable[str], allowed: FrozenSet[str], setting: str
+) -> None:
+    refused = sorted({a.strip().lower() for a in addresses} - allowed)
+    if refused:
+        raise UserInputError(
+            f"Not done: {', '.join(refused)} not on this server's allow list. Only the "
+            f"person who runs the server can change it ({setting})."
+        )
+
+
+def _stop_dry_run(setting: str, preview: str) -> None:
+    raise UserInputError(
+        "Not done: dry run is on. Only the person who runs the server can turn it off "
+        f"({setting}=off).\n\nPreview:\n{preview}"
+    )
+
+
+def refuse_attachments() -> None:
+    """Refuse added attachments: they can read local files or contact any web address."""
+    if _guard is not None:
+        raise UserInputError("Not done: this server does not add attachments to mail.")
+
+
+def _header_recipients(value: str) -> set[str]:
+    """Return every address in a recipient header, including any inside a display name."""
+    parsed = [address for _, address in getaddresses([value])]
+    if not all(_ADDRESS.fullmatch(address) for address in parsed):
+        raise UserInputError(
+            "Not done: a recipient cannot be read, so it cannot be checked."
+        )
+    return {*parsed, *_ADDRESS.findall(value)}
+
+
+def _decoded(value: Any) -> str:
+    return str(make_header(decode_header(str(value))))
+
+
+def _preview_message(message: Message, bcc: str) -> str:
+    lines = [
+        f"{name}: {_decoded(message[name])}"
+        for name in ("From", "To", "Cc", "Subject")
+        if message[name]
+    ]
+    if bcc:
+        lines.append(f"Bcc: {_decoded(bcc)}")
+    text = ""
+    for part in message.walk():
+        if part.get_filename():
+            lines.append(f"Attachment: {_decoded(part.get_filename())}")
+        elif part.get_content_type() == "text/plain" and not text:
+            payload = part.get_payload(decode=True) or b""
+            text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+    return "\n".join([*lines, "", text])
+
+
+def check_message(raw_message_b64: str, bcc: Optional[Iterable[str]]) -> None:
+    """Raise unless the finished message may go out to everyone it names.
+
+    ``bcc`` repeats the envelope-only recipients, which SMTP messages do not carry.
+    """
+    if _guard is None:
+        return
+    message = message_from_bytes(base64.urlsafe_b64decode(raw_message_b64))
+    bcc_values = [str(v) for v in message.get_all("Bcc", [])] or list(bcc or [])
+    values = [str(v) for h in _RECIPIENT_HEADERS for v in message.get_all(h, [])]
+    recipients = {
+        address
+        for value in [*values, *(bcc or [])]
+        for address in _header_recipients(value)
+    }
+    if not recipients:
+        raise UserInputError("Not done: the message names no recipient.")
+    _check_allowed(recipients, _guard.recipients, RECIPIENTS_ENV)
+    if _guard.gmail_dry_run:
+        _stop_dry_run(
+            GMAIL_DRY_RUN_ENV, _preview_message(message, ", ".join(bcc_values))
+        )
+
+
+def check_calendars(calendar_ids: Iterable[str]) -> None:
+    """Raise unless every calendar may be changed."""
+    if _guard is not None:
+        _check_allowed(calendar_ids, _guard.calendars, CALENDARS_ENV)
+
+
+def check_event(people: Iterable[str], preview: Mapping[str, Any]) -> None:
+    """Raise unless an event change may reach everyone on the event.
+
+    The allowed calendars are on the list too: their addresses are organizers and
+    guests of their own events. No address the caller supplies is exempt.
+    """
+    if _guard is None:
+        return
+    _check_allowed(people, _guard.recipients | _guard.calendars, RECIPIENTS_ENV)
+    if _guard.calendar_dry_run:
+        _stop_dry_run(
+            CALENDAR_DRY_RUN_ENV,
+            "\n".join(f"{name}: {value}" for name, value in preview.items()),
+        )

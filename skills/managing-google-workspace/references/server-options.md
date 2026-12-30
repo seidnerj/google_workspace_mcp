@@ -32,12 +32,31 @@ These mirror the MCP server's own flags. **Default setup**: use stdio transport 
 | `--tool-tier extended` | Balanced set -- core + management tools |
 | `--permissions gmail:organize drive:readonly` | Per-service permission levels. Mutually exclusive with `--read-only` and `--tools` |
 | `--disabled-tools send_gmail_message` | Block individual tools by name. Composes with every option above |
+| `--guard-outbound` | Limit whom the server may reach (see "Outbound guard"). Composes with every option above |
 
 Gmail permission levels: `readonly`, `organize`, `drafts`, `send`, `full` (cumulative).
 Tasks permission levels: `readonly`, `manage`, `full` (cumulative; `manage` allows create/update/move but excludes delete).
+Calendar permission levels: `readonly`, `events`, `full` (cumulative; `events` cannot create, share or delete calendars).
 Other services: `readonly`, `full`.
 
-Every option except `--disabled-tools` is an allowlist. `--disabled-tools` is subtractive, so it combines
+### Outbound guard
+
+`--guard-outbound` is for a server driven by an agent. Only `send_gmail_message` and `manage_event` can then
+change anything; every other tool that is not read-only is removed (except `start_google_auth`).
+
+| Setting | Effect |
+|---------|--------|
+| `WORKSPACE_MCP_ALLOWED_RECIPIENTS` | Comma-separated addresses that may get mail or be on an event. Unset: nobody |
+| `WORKSPACE_MCP_ALLOWED_CALENDARS` | Comma-separated calendar IDs whose events may change; their addresses may also be on an event. Unset: none |
+| `WORKSPACE_MCP_GMAIL_DRY_RUN` | Mail is only shown, not sent, unless this is `off` |
+| `WORKSPACE_MCP_CALENDAR_DRY_RUN` | Event changes are only shown, not made, unless this is `off` |
+
+An event is left alone when anyone already on it is not on the list. Mail gets no added attachments. A result
+that starts with "Not done" changed nothing: report it, and do not retry or look for another way.
+
+### How the options combine
+
+Every option except `--disabled-tools` and `--guard-outbound` is an allowlist. `--disabled-tools` is subtractive, so it combines
 with all of them and **block wins over allow** -- naming a `core` tier tool while running `--tool-tier core`
 removes it. Entries that match no registered tool log a warning at startup rather than failing, since a name
 is legitimately absent when its service was not loaded by `--tools` or `--tool-tier`.

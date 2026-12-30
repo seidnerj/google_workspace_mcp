@@ -20,6 +20,7 @@ import pytz
 from googleapiclient.discovery import Resource, build
 from googleapiclient.errors import HttpError
 
+from core.outbound_guard import check_calendars, check_event, get_outbound_guard
 from core.utils import UserInputError
 
 logger = logging.getLogger(__name__)
@@ -1193,6 +1194,85 @@ def _format_acl_rule(rule: Dict[str, Any]) -> str:
     scope = rule.get("scope", {})
     target = " ".join(filter(None, (scope.get("type"), scope.get("value"))))
     return f"- {rule.get('role')}: {target} (Rule ID: {rule.get('id')})"
+
+
+def _event_people(event: Dict[str, Any]) -> set[str]:
+    """Return the organizer and guests of an event, all of whom a change can reach."""
+    guests = event.get("attendees", [])
+    if event.get("attendeesOmitted") or not all(g.get("email") for g in guests):
+        raise UserInputError(
+            "Not done: this event does not show all its guests, so they cannot be checked."
+        )
+    entries = [event.get("organizer", {}), *guests]
+    return {e["email"].strip().lower() for e in entries if e.get("email")}
+
+
+async def _primary_calendar_id(service: Resource, user_google_email: str) -> str:
+    """Return the address behind "primary", as Google reports it for the login in use."""
+    calendar = await asyncio.to_thread(
+        service.calendars().get(calendarId="primary").execute
+    )
+    address = str(calendar.get("id", "")).strip().lower()
+    if address != user_google_email.strip().lower():
+        raise UserInputError(
+            "Not done: the login in use does not belong to user_google_email."
+        )
+    return address
+
+
+async def _guard_event_change(
+    service: Resource,
+    action: str,
+    user_google_email: str,
+    calendar_id: str,
+    destination_calendar_id: Optional[str],
+    event_id: Optional[str],
+    attendees: Optional[List[Union[str, Dict[str, Any]]]],
+    this_and_following: bool,
+    preview: Dict[str, Any],
+) -> None:
+    """Apply the outbound guard, if any, to a manage_event call before it changes anything.
+
+    Checks the guests an event has as well as the new ones, since both hear of a change.
+    """
+    if get_outbound_guard() is None:
+        return
+
+    calendars = [c for c in (calendar_id, destination_calendar_id) if c]
+    if "primary" in calendars:
+        primary = await _primary_calendar_id(service, user_google_email)
+        calendars = [primary if c == "primary" else c for c in calendars]
+    check_calendars(calendars)
+
+    people = {
+        str(a["email"]).strip().lower() for a in _normalize_attendees(attendees) or []
+    }
+    if event_id:
+        events = service.events()
+        event = await asyncio.to_thread(
+            events.get(calendarId=calendar_id, eventId=event_id).execute
+        )
+        preview = {**preview, "current title": event.get("summary", "No Title")}
+        if action == "rsvp":
+            people |= _event_people({"organizer": event.get("organizer", {})})
+        else:
+            people |= _event_people(event)
+        # Single dates of a series can have guests of their own.
+        series_id = event_id if event.get("recurrence") else None
+        if this_and_following:
+            series_id = event.get("recurringEventId")
+        request = (
+            events.instances(calendarId=calendar_id, eventId=series_id)
+            if series_id and action != "rsvp"
+            else None
+        )
+        while request is not None:
+            page = await asyncio.to_thread(request.execute)
+            for instance in page.get("items", []):
+                people |= _event_people(instance)
+            request = events.instances_next(request, page)
+
+    check_event(people, preview)
 
 
 async def _move_event(
