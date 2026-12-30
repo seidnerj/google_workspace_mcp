@@ -25,6 +25,7 @@ from gcalendar.calendar_helpers import (
     _format_event_detail_lines,
     _format_event_time,
     _get_meeting_link,
+    _guard_event_change,
     _manage_calendar_acl,
     _move_event,
     _normalize_attendees,
@@ -1019,6 +1020,7 @@ async def manage_event(
     Returns:
         str: Confirmation message with event details.
     """
+    preview = {k: v for k, v in locals().items() if v is not None and k != "service"}
     action_lower = action.lower().strip()
 
     if send_updates is not None:
@@ -1030,6 +1032,18 @@ async def manage_event(
 
     if this_and_following and action_lower != "update":
         raise UserInputError("this_and_following applies only to the update action.")
+
+    await _guard_event_change(
+        service=service,
+        action=action_lower,
+        user_google_email=user_google_email,
+        calendar_id=calendar_id,
+        destination_calendar_id=destination_calendar_id,
+        event_id=event_id,
+        attendees=attendees,
+        this_and_following=this_and_following,
+        preview=preview,
+    )
 
     # Resolve the conferencing inputs (raw payload or helper params) once for the
     # actions that build an event body.

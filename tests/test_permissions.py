@@ -22,6 +22,9 @@ from auth.permissions import (
     SERVICE_PERMISSION_LEVELS,
 )
 from auth.scopes import (
+    CALENDAR_EVENTS_SCOPE,
+    CALENDAR_READONLY_SCOPE,
+    CALENDAR_SCOPE,
     GMAIL_READONLY_SCOPE,
     GMAIL_LABELS_SCOPE,
     GMAIL_MODIFY_SCOPE,
@@ -143,6 +146,14 @@ class TestGetScopesForPermission:
         scopes = get_scopes_for_permission("tasks", "manage")
         assert TASKS_SCOPE in scopes
         assert TASKS_READONLY_SCOPE in scopes
+
+    def test_calendar_events_excludes_calendar_management(self):
+        """The events level changes events, but cannot create, share or delete calendars."""
+        assert get_scopes_for_permission("calendar", "events") == [
+            CALENDAR_EVENTS_SCOPE,
+            CALENDAR_READONLY_SCOPE,
+        ]
+        assert CALENDAR_SCOPE in get_scopes_for_permission("calendar", "full")
 
     def test_tasks_full_includes_write_scope(self):
         """Full level should include write and readonly scopes from lower levels."""

@@ -594,6 +594,16 @@ def main():
         ),
     )
     parser.add_argument(
+        "--guard-outbound",
+        action="store_true",
+        help=(
+            "Limit whom the server may reach: only send_gmail_message and manage_event "
+            "can change anything, only for the addresses in WORKSPACE_MCP_ALLOWED_RECIPIENTS "
+            "and the calendars in WORKSPACE_MCP_ALLOWED_CALENDARS, and as a dry run until "
+            "WORKSPACE_MCP_GMAIL_DRY_RUN / WORKSPACE_MCP_CALENDAR_DRY_RUN is 'off'."
+        ),
+    )
+    parser.add_argument(
         "--transport",
         choices=["stdio", "streamable-http"],
         default=None,
@@ -612,6 +622,7 @@ def main():
             "Granular per-service permission levels. Format: service:level. "
             "Example: --permissions gmail:organize drive:readonly. "
             "Gmail levels: readonly, organize, drafts, send, full (cumulative). "
+            "Calendar levels: readonly, events, full. "
             "Other services: readonly, full. "
             "Join levels with '+' to grant only the scopes each named level adds "
             "(e.g. gmail:readonly+send). "
@@ -629,6 +640,14 @@ def main():
         validate_file_limit_settings()
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.guard_outbound:
+        from core.outbound_guard import load_outbound_guard, set_outbound_guard
+
+        try:
+            set_outbound_guard(load_outbound_guard())
+        except ValueError as exc:
+            parser.error(str(exc))
 
     try:
         stateless_http = get_stateless_http()
@@ -777,6 +796,8 @@ def main():
         flags.append("read-only")
     if args.permissions:
         flags.append("granular permissions")
+    if args.guard_outbound:
+        flags.append("outbound guard")
 
     ui = StartupDisplay(safe_print)
     ui.blank()

@@ -9,6 +9,7 @@ Usage:
     --permissions gmail:organize drive:readonly
 
 Gmail levels: readonly, organize, drafts, send, full
+Calendar levels: readonly, events, full
 Tasks levels: readonly, manage, full
 Other services: readonly, full (extensible by adding entries to SERVICE_PERMISSION_LEVELS)
 
@@ -81,6 +82,7 @@ SERVICE_PERMISSION_LEVELS: Dict[str, List[Tuple[str, List[str]]]] = {
     ],
     "calendar": [
         ("readonly", [CALENDAR_READONLY_SCOPE]),
+        ("events", [CALENDAR_EVENTS_SCOPE]),
         ("full", [CALENDAR_SCOPE, CALENDAR_EVENTS_SCOPE]),
     ],
     "docs": [
