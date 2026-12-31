@@ -2,6 +2,7 @@
 
 import base64
 from collections.abc import Iterator
+from dataclasses import replace
 from email.message import EmailMessage
 from types import SimpleNamespace
 from typing import Any
@@ -54,6 +55,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     for name in (
         og.RECIPIENTS_ENV,
         og.CALENDARS_ENV,
+        og.OTHERS_ENV,
         og.GMAIL_DRY_RUN_ENV,
         og.CALENDAR_DRY_RUN_ENV,
     ):
@@ -85,6 +87,15 @@ def test_an_entry_that_is_not_an_address_stops_the_server(clean_env, value) -> N
     clean_env.setenv(og.RECIPIENTS_ENV, value)
     with pytest.raises(ValueError, match="entry 1 is not an email address"):
         og.load_outbound_guard()
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("", False), ("refuse", False), ("on", False), ("*", False), (" If-Named", True)],
+)
+def test_only_if_named_lets_a_call_name_others(clean_env, value, expected) -> None:
+    clean_env.setenv(og.OTHERS_ENV, value)
+    assert og.load_outbound_guard().others_if_named is expected
 
 
 # --- tools ------------------------------------------------------------------
@@ -123,7 +134,9 @@ def test_removes_every_other_tool_that_changes_something(monkeypatch) -> None:
 # --- mail -------------------------------------------------------------------
 
 
-async def _transmit(headers: dict[str, str], bcc: Any = None, effective="api") -> Any:
+async def _transmit(
+    headers: dict[str, str], bcc: Any = None, effective="api", confirmed: Any = None
+) -> Any:
     message = EmailMessage()
     for name, value in headers.items():
         message[name] = value
@@ -148,6 +161,7 @@ async def _transmit(headers: dict[str, str], bcc: Any = None, effective="api") -
             action_label="Email sent",
             attachment_info="",
             trailing_note="",
+            confirmed_recipients=confirmed,
         )
     finally:
         _transmit.sent = send.called  # type: ignore[attr-defined]
@@ -483,3 +497,201 @@ async def test_without_the_guard_events_change_as_before() -> None:
     await _manage(service, "delete", event_id="e1")
     service.events.return_value.instances.assert_not_called()
     assert _changed(service)
+
+
+# --- naming others ----------------------------------------------------------
+
+OTHER = "other@example.net"
+
+
+@pytest.fixture
+def if_named() -> None:
+    og.set_outbound_guard(replace(_guard(), others_if_named=True))
+
+
+@pytest.mark.asyncio
+async def test_naming_others_changes_nothing_unless_the_operator_allows_it() -> None:
+    with pytest.raises(UserInputError, match=f"Not done: {STRANGER} not on"):
+        await _transmit({"To": STRANGER}, confirmed=[STRANGER])
+    service = _calendar({})
+    with pytest.raises(UserInputError, match=f"Not done: {STRANGER} not on"):
+        await _manage(
+            service,
+            "create",
+            attendees=[STRANGER],
+            confirmed_recipients=[STRANGER],
+            **NEW,
+        )
+    assert not _was_sent() and not _changed(service)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [None, [], [STRANGER], [FRIEND, STRANGER]])
+async def test_mail_to_others_must_name_every_one_of_them(if_named, confirmed) -> None:
+    headers = {"To": f"{FRIEND}, {STRANGER}", "Bcc": OTHER}
+    with pytest.raises(UserInputError) as error:
+        await _transmit(headers, confirmed=confirmed)
+    assert f"would also reach {OTHER}, {STRANGER}." in str(error.value)
+    assert not _was_sent()
+
+
+@pytest.mark.asyncio
+async def test_mail_goes_to_others_once_they_are_named(if_named) -> None:
+    headers = {"To": f"{FRIEND}, {STRANGER}", "Bcc": OTHER}
+    await _transmit(headers, confirmed=[OTHER, f" {STRANGER.upper()}"])
+    assert _was_sent()
+    await _transmit({"To": FRIEND})
+    assert _was_sent()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward", [False, True])
+async def test_the_mail_tool_passes_the_named_people_on(
+    monkeypatch, if_named, forward
+) -> None:
+    service = MagicMock()
+    users = service.users.return_value
+    send_as = users.settings.return_value.sendAs.return_value
+    send_as.list.return_value.execute.return_value = {"sendAs": []}
+    users.messages.return_value.get.return_value.execute.return_value = {
+        "id": "m1",
+        "payload": {
+            "mimeType": "text/plain",
+            "body": {"data": ""},
+            "headers": [{"name": "From", "value": FRIEND}],
+        },
+    }
+    send = AsyncMock(return_value={"id": "sent-1"})
+    monkeypatch.setattr(transport, "send_message_once", send)
+    kwargs = {"forward_message_id": "m1"} if forward else {}
+
+    async def call(**more: Any) -> Any:
+        return await _unwrap(send_gmail_message)(
+            service,
+            ME,
+            to=STRANGER,
+            subject="Visit",
+            body="ok",
+            include_signature=False,
+            **kwargs,
+            **more,
+        )
+
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await call()
+    send.assert_not_called()
+    await call(confirmed_recipients=[STRANGER])
+    send.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,event,kwargs",
+    [
+        ("create", {}, {**NEW, "attendees": [STRANGER]}),
+        ("update", GUEST, {"event_id": "e1", "summary": "New"}),
+        ("delete", GUEST, {"event_id": "e1"}),
+        (
+            "rsvp",
+            {
+                "organizer": {"email": STRANGER},
+                "attendees": [{"email": ME, "self": True}],
+            },
+            {"event_id": "e1", "response": "accepted"},
+        ),
+    ],
+)
+async def test_an_event_with_others_changes_only_when_they_are_named(
+    if_named, action, event, kwargs
+) -> None:
+    service = _calendar(event)
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await _manage(service, action, **kwargs)
+    assert not _changed(service)
+    await _manage(service, action, confirmed_recipients=[STRANGER], **kwargs)
+    assert _changed(service)
+
+
+@pytest.mark.asyncio
+async def test_guests_that_cannot_be_seen_cannot_be_confirmed(if_named) -> None:
+    service = _calendar({"attendeesOmitted": True})
+    with pytest.raises(UserInputError, match="does not show all its guests"):
+        await _manage(service, "delete", event_id="e1", confirmed_recipients=[STRANGER])
+    assert not _changed(service)
+
+
+EVERY_ACTION = [
+    ("create", {}, {**NEW, "attendees": [STRANGER]}),
+    ("update", GUEST, {"event_id": "e1", "summary": "New"}),
+    ("delete", GUEST, {"event_id": "e1"}),
+    (
+        "rsvp",
+        {"organizer": {"email": STRANGER}, "attendees": [{"email": ME, "self": True}]},
+        {"event_id": "e1", "response": "accepted"},
+    ),
+    ("move", GUEST, {"event_id": "e1", "destination_calendar_id": SHARED}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argument", ["calendar_id", "destination_calendar_id"])
+@pytest.mark.parametrize("action,event,kwargs", EVERY_ACTION)
+async def test_naming_someone_as_a_calendar_does_not_exempt_them(
+    if_named, action, event, kwargs, argument
+) -> None:
+    service = _calendar(event)
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await _manage(service, action, **{**kwargs, argument: STRANGER})
+    assert not _changed(service)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calendar_id", [STRANGER, "PRIMARY", "Group1@cal.example.net"])
+@pytest.mark.parametrize(
+    "action,kwargs",
+    [
+        ("create", NEW),
+        ("update", {"event_id": "e1", "summary": "New"}),
+        ("delete", {"event_id": "e1"}),
+        ("rsvp", {"event_id": "e1", "response": "accepted"}),
+        ("move", {"event_id": "e1", "destination_calendar_id": SHARED}),
+    ],
+)
+async def test_a_calendar_that_is_not_on_the_list_must_be_named(
+    if_named, action, kwargs, calendar_id
+) -> None:
+    """Anyone can share a calendar with the login and read what is written there."""
+    guest = {"attendees": [{"email": ME, "self": True}]}
+    service = _calendar(guest)
+    with pytest.raises(UserInputError, match="would also reach"):
+        await _manage(service, action, calendar_id=calendar_id, **kwargs)
+    assert not _changed(service)
+    await _manage(
+        service,
+        action,
+        calendar_id=calendar_id,
+        confirmed_recipients=[calendar_id],
+        **kwargs,
+    )
+    assert _changed(service)
+
+
+@pytest.mark.asyncio
+async def test_a_move_to_a_calendar_that_is_not_on_the_list_must_name_it(
+    if_named,
+) -> None:
+    service = _calendar({})
+    move = {"event_id": "e1", "destination_calendar_id": STRANGER}
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await _manage(service, "move", **move)
+    assert not _changed(service)
+    await _manage(service, "move", confirmed_recipients=[STRANGER], **move)
+    assert _changed(service)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_still_stops_a_call_that_names_others() -> None:
+    og.set_outbound_guard(replace(_guard(dry_run=True), others_if_named=True))
+    with pytest.raises(UserInputError, match="dry run is on"):
+        await _transmit({"To": STRANGER}, confirmed=[STRANGER])
+    assert not _was_sent()

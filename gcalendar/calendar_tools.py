@@ -954,6 +954,7 @@ async def manage_event(
     end_timezone: Optional[str] = None,
     this_and_following: bool = False,
     destination_calendar_id: Optional[str] = None,
+    confirmed_recipients: Optional[StringList] = None,
 ) -> str:
     """
     Manages calendar events. Supports creating, updating, deleting, moving, and RSVP.
@@ -1016,6 +1017,9 @@ async def manage_event(
             series before it and starting a new series there; earlier instances are kept.
             Updating the series ID instead changes every instance, and moving its start or
             recurrence drops past instances that no longer match. Defaults to False.
+        confirmed_recipients (Optional[List[str]]): Only with --guard-outbound: addresses
+            outside the server's allow list that this call may reach. Set it only after the
+            user approved exactly this call, to the addresses a refused call named.
 
     Returns:
         str: Confirmation message with event details.
@@ -1042,6 +1046,7 @@ async def manage_event(
         event_id=event_id,
         attendees=attendees,
         this_and_following=this_and_following,
+        confirmed_recipients=confirmed_recipients,
         preview=preview,
     )
 

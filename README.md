@@ -216,7 +216,7 @@ uvx workspace-mcp --transport streamable-http --tool-tier core
 
 **Per-request toolsets** let HTTP clients sharing one server see different tools, using the same headers as the GitHub MCP server. `X-MCP-Toolsets` takes comma-separated service names (the `--tools` names, e.g. `gmail,drive`) and `X-MCP-Tools` takes comma-separated tool names (e.g. `search_gmail_messages`); when both are sent the request gets the union. Names ignore case and whitespace, unknown names match nothing, and a blank or missing header leaves the tool list unchanged. Headers only narrow what the server already loaded: a tool removed by the tier, `--tools`, `--read-only`, `--permissions` or `--disabled-tools` stays unavailable, and calls to tools outside the request's selection fail as unknown tools.
 
-**Outbound guard** limits an agent-driven server: with `--guard-outbound`, only `send_gmail_message` and `manage_event` can change anything, only for the addresses in `WORKSPACE_MCP_ALLOWED_RECIPIENTS` and the calendars in `WORKSPACE_MCP_ALLOWED_CALENDARS`, and as a dry run until `WORKSPACE_MCP_GMAIL_DRY_RUN` / `WORKSPACE_MCP_CALENDAR_DRY_RUN` is `off`.
+**Outbound guard** limits an agent-driven server: with `--guard-outbound`, only `send_gmail_message` and `manage_event` can change anything, only for the addresses in `WORKSPACE_MCP_ALLOWED_RECIPIENTS` (others only when named in the call, with `WORKSPACE_MCP_OTHER_RECIPIENTS=if-named`) and the calendars in `WORKSPACE_MCP_ALLOWED_CALENDARS`, and as a dry run until `WORKSPACE_MCP_GMAIL_DRY_RUN` / `WORKSPACE_MCP_CALENDAR_DRY_RUN` is `off`.
 
 ## Connect Your Client
 

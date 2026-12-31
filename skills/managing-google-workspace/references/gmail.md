@@ -117,6 +117,7 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
 | reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
+| confirmed_recipients | array | no | | Only with `--guard-outbound`: addresses outside the server's allow list that this call may reach. Set only after the user approved exactly this call |
 | quote_original | boolean | no | quote on replies | Include the message being replied to as a quoted original (requires thread_id); pass false to leave it out |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |

@@ -23,6 +23,7 @@ from core.utils import UserInputError
 logger = logging.getLogger(__name__)
 
 RECIPIENTS_ENV = "WORKSPACE_MCP_ALLOWED_RECIPIENTS"
+OTHERS_ENV = "WORKSPACE_MCP_OTHER_RECIPIENTS"
 CALENDARS_ENV = "WORKSPACE_MCP_ALLOWED_CALENDARS"
 GMAIL_DRY_RUN_ENV = "WORKSPACE_MCP_GMAIL_DRY_RUN"
 CALENDAR_DRY_RUN_ENV = "WORKSPACE_MCP_CALENDAR_DRY_RUN"
@@ -41,6 +42,8 @@ class OutboundGuard:
     calendars: FrozenSet[str]
     gmail_dry_run: bool
     calendar_dry_run: bool
+    # Whether a call may reach people and calendars not on the lists by naming them.
+    others_if_named: bool = False
 
 
 _guard: Optional[OutboundGuard] = None
@@ -65,6 +68,15 @@ def _read_addresses(name: str) -> FrozenSet[str]:
     return frozenset(entries)
 
 
+def _read_others_if_named() -> bool:
+    value = os.getenv(OTHERS_ENV, "").strip().lower()
+    if value not in {"", "refuse", "if-named"}:
+        logger.warning(
+            "%s is neither refuse nor if-named, so others stay refused", OTHERS_ENV
+        )
+    return value == "if-named"
+
+
 def _read_dry_run(name: str) -> bool:
     value = os.getenv(name, "").strip().lower()
     if value not in {"", "on", "off"}:
@@ -79,6 +91,7 @@ def load_outbound_guard() -> OutboundGuard:
         calendars=_read_addresses(CALENDARS_ENV),
         gmail_dry_run=_read_dry_run(GMAIL_DRY_RUN_ENV),
         calendar_dry_run=_read_dry_run(CALENDAR_DRY_RUN_ENV),
+        others_if_named=_read_others_if_named(),
     )
 
 
@@ -98,6 +111,24 @@ def _check_allowed(
         raise UserInputError(
             f"Not done: {', '.join(refused)} not on this server's allow list. Only the "
             f"person who runs the server can change it ({setting})."
+        )
+
+
+def _check_people(
+    addresses: Iterable[str],
+    allowed: FrozenSet[str],
+    confirmed: Optional[Iterable[str]],
+) -> None:
+    """Raise unless each address is on the list or, where others may be named, named in this call."""
+    others = sorted({a.strip().lower() for a in addresses} - allowed)
+    if not (_guard and _guard.others_if_named):
+        return _check_allowed(others, allowed, RECIPIENTS_ENV)
+    unnamed = set(others) - {str(c).strip().lower() for c in confirmed or []}
+    if unnamed:
+        raise UserInputError(
+            f"Not done: this would also reach {', '.join(others)}. Show the user exactly "
+            "what goes out and to whom. Only after they approved that, repeat the call "
+            "with confirmed_recipients set to these addresses."
         )
 
 
@@ -146,10 +177,15 @@ def _preview_message(message: Message, bcc: str) -> str:
     return "\n".join([*lines, "", text])
 
 
-def check_message(raw_message_b64: str, bcc: Optional[Iterable[str]]) -> None:
+def check_message(
+    raw_message_b64: str,
+    bcc: Optional[Iterable[str]],
+    confirmed: Optional[Iterable[str]],
+) -> None:
     """Raise unless the finished message may go out to everyone it names.
 
     ``bcc`` repeats the envelope-only recipients, which SMTP messages do not carry.
+    ``confirmed`` are the people the caller named as approved by the user.
     """
     if _guard is None:
         return
@@ -163,7 +199,7 @@ def check_message(raw_message_b64: str, bcc: Optional[Iterable[str]]) -> None:
     }
     if not recipients:
         raise UserInputError("Not done: the message names no recipient.")
-    _check_allowed(recipients, _guard.recipients, RECIPIENTS_ENV)
+    _check_people(recipients, _guard.recipients, confirmed)
     if _guard.gmail_dry_run:
         _stop_dry_run(
             GMAIL_DRY_RUN_ENV, _preview_message(message, ", ".join(bcc_values))
@@ -171,20 +207,31 @@ def check_message(raw_message_b64: str, bcc: Optional[Iterable[str]]) -> None:
 
 
 def check_calendars(calendar_ids: Iterable[str]) -> None:
-    """Raise unless every calendar may be changed."""
-    if _guard is not None:
+    """Raise unless every calendar may be changed.
+
+    Where others may be named, check_event decides about calendars as about people.
+    """
+    if _guard is not None and not _guard.others_if_named:
         _check_allowed(calendar_ids, _guard.calendars, CALENDARS_ENV)
 
 
-def check_event(people: Iterable[str], preview: Mapping[str, Any]) -> None:
-    """Raise unless an event change may reach everyone on the event.
+def check_event(
+    people: Iterable[str],
+    calendar_ids: Iterable[str],
+    confirmed: Optional[Iterable[str]],
+    preview: Mapping[str, Any],
+) -> None:
+    """Raise unless an event change may reach everyone on the event and its calendars.
 
     The allowed calendars are on the list too: their addresses are organizers and
-    guests of their own events. No address the caller supplies is exempt.
+    guests of their own events. No address the caller supplies is exempt, not even the
+    calendar being changed: anyone can share theirs with the login and read what is
+    written there.
     """
     if _guard is None:
         return
-    _check_allowed(people, _guard.recipients | _guard.calendars, RECIPIENTS_ENV)
+    reached = {*people, *calendar_ids}
+    _check_people(reached, _guard.recipients | _guard.calendars, confirmed)
     if _guard.calendar_dry_run:
         _stop_dry_run(
             CALENDAR_DRY_RUN_ENV,
