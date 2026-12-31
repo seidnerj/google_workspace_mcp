@@ -3455,6 +3455,12 @@ async def send_gmail_message(
     priority: Annotated[
         MessagePriority, Field(description=PRIORITY_DESCRIPTION)
     ] = "normal",
+    confirmed_recipients: Annotated[
+        Optional[StringList],
+        Field(
+            description="Only with --guard-outbound: addresses outside the server's allow list that this mail may reach. Set it only after the user approved exactly this mail, to the addresses a refused call named.",
+        ),
+    ] = None,
 ) -> str:
     """
     Sends an email using the user's Gmail account. Supports new emails, replies, and
@@ -3527,6 +3533,9 @@ async def send_gmail_message(
             unless they are already in To (so an explicit 'to' that redirects the reply still
             keeps them on it).
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
+        confirmed_recipients (Optional[List[str]]): Only with --guard-outbound: addresses
+            outside the server's allow list that this mail may reach. Set it only after the
+            user approved exactly this mail, to the addresses a refused call named.
 
     Returns:
         str: Confirmation message with the sent email's message ID.
@@ -3660,6 +3669,7 @@ async def send_gmail_message(
             user_google_email=user_google_email,
             direction=direction,
             priority=priority,
+            confirmed_recipients=confirmed_recipients,
         )
 
     if body is None or (not thread_id and not (subject or "").strip()):
@@ -3863,6 +3873,7 @@ async def send_gmail_message(
         action_label="Email sent",
         attachment_info=attachment_info,
         trailing_note=name_note + quote_note + tz_note + skipped_note,
+        confirmed_recipients=confirmed_recipients,
     )
 
 
@@ -3906,6 +3917,7 @@ async def _forward_gmail_message_impl(
     attachments: Optional[List[Dict[str, Any]]] = None,
     priority: MessagePriority = "normal",
     draft_id: Optional[str] = None,
+    confirmed_recipients: Optional[List[str]] = None,
 ) -> str:
     """Build a forward of an existing Gmail message and send it or save it as a draft.
 
@@ -4096,6 +4108,7 @@ async def _forward_gmail_message_impl(
         action_label="Email forwarded",
         attachment_info=attachment_info,
         trailing_note=tz_note,
+        confirmed_recipients=confirmed_recipients,
     )
 
 

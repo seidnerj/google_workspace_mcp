@@ -47,11 +47,14 @@ change anything; every other tool that is not read-only is removed (except `star
 | Setting | Effect |
 |---------|--------|
 | `WORKSPACE_MCP_ALLOWED_RECIPIENTS` | Comma-separated addresses that may get mail or be on an event. Unset: nobody |
-| `WORKSPACE_MCP_ALLOWED_CALENDARS` | Comma-separated calendar IDs whose events may change; their addresses may also be on an event. Unset: none |
+| `WORKSPACE_MCP_OTHER_RECIPIENTS` | `if-named`: a call may also reach others when its `confirmed_recipients` names every one of them. `refuse` or unset: never |
+| `WORKSPACE_MCP_ALLOWED_CALENDARS` | Comma-separated calendar IDs whose events may change; their addresses may also be on an event. `*`: every calendar whose events the login may change. Unset: none |
 | `WORKSPACE_MCP_GMAIL_DRY_RUN` | Mail is only shown, not sent, unless this is `off` |
 | `WORKSPACE_MCP_CALENDAR_DRY_RUN` | Event changes are only shown, not made, unless this is `off` |
 
-An event is left alone when anyone already on it is not on the list. Mail gets no added attachments. A result
+An event is left alone when anyone already on it is not on the list. With `if-named`, the refusal lists everyone
+else the call would reach. The server cannot tell whether a person approved: have the client ask a person
+whenever `confirmed_recipients` is set. Mail gets no added attachments. A result
 that starts with "Not done" changed nothing: report it, and do not retry or look for another way.
 
 ### How the options combine

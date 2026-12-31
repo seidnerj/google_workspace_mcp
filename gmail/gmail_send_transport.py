@@ -109,13 +109,14 @@ async def dispatch_transmit(
     action_label: str,
     attachment_info: str,
     trailing_note: str,
+    confirmed_recipients: list[str] | None = None,
 ) -> str:
     """Transmit a pre-encoded RFC 822 message via the resolved transport.
 
     *raw_message_b64* is a URL-safe base64-encoded byte string of the full
     MIME message.  Returns a human-readable result string.
     """
-    check_message(raw_message_b64, bcc)
+    check_message(raw_message_b64, bcc, confirmed_recipients)
 
     if effective == "smtp":
         result = await _dispatch_smtp(

@@ -101,6 +101,7 @@ still send some emails when `send_updates="none"`.
 | rsvp_comment | string | no | | Message sent with the RSVP (rsvp only) |
 | send_updates | string | no | none for move; all otherwise | `all`, `externalOnly`, or `none`. Applies to every action |
 | this_and_following | boolean | no | false | Update only. With a recurring instance `event_id`, splits the series there so the change applies to that instance and all later ones while earlier instances keep the original schedule. Updating the series ID moves every instance and can drop past ones |
+| confirmed_recipients | array | no | | Only with `--guard-outbound`: addresses outside the server's allow list that this call may reach. Set only after the user approved exactly this call |
 
 **Reminder format** (each item is a dict):
 - `{"method": "email", "minutes": 30}` -- email reminder 30 minutes before

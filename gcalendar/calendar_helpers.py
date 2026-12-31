@@ -1229,6 +1229,7 @@ async def _guard_event_change(
     event_id: Optional[str],
     attendees: Optional[List[Union[str, Dict[str, Any]]]],
     this_and_following: bool,
+    confirmed_recipients: Optional[List[str]],
     preview: Dict[str, Any],
 ) -> None:
     """Apply the outbound guard, if any, to a manage_event call before it changes anything.
@@ -1272,7 +1273,7 @@ async def _guard_event_change(
                 people |= _event_people(instance)
             request = events.instances_next(request, page)
 
-    check_event(people, preview)
+    check_event(people, calendars, confirmed_recipients, preview)
 
 
 async def _move_event(
