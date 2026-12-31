@@ -89,18 +89,6 @@ def test_an_entry_that_is_not_an_address_stops_the_server(clean_env, value) -> N
         og.load_outbound_guard()
 
 
-def test_a_star_means_every_calendar_but_never_every_recipient(clean_env) -> None:
-    clean_env.setenv(og.CALENDARS_ENV, " * ")
-    assert og.load_outbound_guard().calendars is None
-    clean_env.setenv(og.CALENDARS_ENV, f"*,{ME}")
-    with pytest.raises(ValueError, match="entry 1 is not an email address"):
-        og.load_outbound_guard()
-    clean_env.setenv(og.CALENDARS_ENV, "*")
-    clean_env.setenv(og.RECIPIENTS_ENV, "*")
-    with pytest.raises(ValueError, match="entry 1 is not an email address"):
-        og.load_outbound_guard()
-
-
 @pytest.mark.parametrize(
     "value,expected",
     [("", False), ("refuse", False), ("on", False), ("*", False), (" If-Named", True)],
@@ -632,18 +620,73 @@ async def test_guests_that_cannot_be_seen_cannot_be_confirmed(if_named) -> None:
     assert not _changed(service)
 
 
+EVERY_ACTION = [
+    ("create", {}, {**NEW, "attendees": [STRANGER]}),
+    ("update", GUEST, {"event_id": "e1", "summary": "New"}),
+    ("delete", GUEST, {"event_id": "e1"}),
+    (
+        "rsvp",
+        {"organizer": {"email": STRANGER}, "attendees": [{"email": ME, "self": True}]},
+        {"event_id": "e1", "response": "accepted"},
+    ),
+    ("move", GUEST, {"event_id": "e1", "destination_calendar_id": SHARED}),
+]
+
+
 @pytest.mark.asyncio
-async def test_with_every_calendar_allowed_only_its_own_address_is_exempt() -> None:
-    og.set_outbound_guard(replace(_guard(), calendars=None))
-    group = "Family123@group.calendar.example.com"
-    service = _calendar({"organizer": {"email": group.lower()}})
-    await _manage(service, "delete", calendar_id=group, event_id="e1")
+@pytest.mark.parametrize("argument", ["calendar_id", "destination_calendar_id"])
+@pytest.mark.parametrize("action,event,kwargs", EVERY_ACTION)
+async def test_naming_someone_as_a_calendar_does_not_exempt_them(
+    if_named, action, event, kwargs, argument
+) -> None:
+    service = _calendar(event)
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await _manage(service, action, **{**kwargs, argument: STRANGER})
+    assert not _changed(service)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calendar_id", [STRANGER, "PRIMARY", "Group1@cal.example.net"])
+@pytest.mark.parametrize(
+    "action,kwargs",
+    [
+        ("create", NEW),
+        ("update", {"event_id": "e1", "summary": "New"}),
+        ("delete", {"event_id": "e1"}),
+        ("rsvp", {"event_id": "e1", "response": "accepted"}),
+        ("move", {"event_id": "e1", "destination_calendar_id": SHARED}),
+    ],
+)
+async def test_a_calendar_that_is_not_on_the_list_must_be_named(
+    if_named, action, kwargs, calendar_id
+) -> None:
+    """Anyone can share a calendar with the login and read what is written there."""
+    guest = {"attendees": [{"email": ME, "self": True}]}
+    service = _calendar(guest)
+    with pytest.raises(UserInputError, match="would also reach"):
+        await _manage(service, action, calendar_id=calendar_id, **kwargs)
+    assert not _changed(service)
+    await _manage(
+        service,
+        action,
+        calendar_id=calendar_id,
+        confirmed_recipients=[calendar_id],
+        **kwargs,
+    )
     assert _changed(service)
 
-    service = _calendar({"organizer": {"email": SHARED}})
-    with pytest.raises(UserInputError, match=f"Not done: {SHARED} not on"):
-        await _manage(service, "delete", calendar_id=group, event_id="e1")
+
+@pytest.mark.asyncio
+async def test_a_move_to_a_calendar_that_is_not_on_the_list_must_name_it(
+    if_named,
+) -> None:
+    service = _calendar({})
+    move = {"event_id": "e1", "destination_calendar_id": STRANGER}
+    with pytest.raises(UserInputError, match=f"would also reach {STRANGER}"):
+        await _manage(service, "move", **move)
     assert not _changed(service)
+    await _manage(service, "move", confirmed_recipients=[STRANGER], **move)
+    assert _changed(service)
 
 
 @pytest.mark.asyncio
